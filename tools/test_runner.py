@@ -1292,6 +1292,36 @@ def test_new_red_checks_after_a_fix_get_another_repair(env):
     assert runner.run_cycle(CFG, fx, lp, lock) == "waiting_ci" and fx.runs == 3
 
 
+def test_ci_repair_start_is_written_before_the_model_runs(env):
+    """بدءُ الإصلاح يظهر في الدفتر والنموذجُ يعمل، ثمّ تعود المرحلةُ إلى انتظار الفحوص حين ينتهي (003، 2026-11-29)."""
+    lp, lock = env
+    _card(lp)
+    seen = []
+
+    class Peek(NewHeads):
+        def run_model(self, tree, prompt, model, budget):
+            seen.append((_state(lp).get("waiting") or {}).get("stage"))
+            return super().run_model(tree, prompt, model, budget)
+
+    fx = Peek()
+    fx.ci = "pending"
+    assert runner.run_cycle(CFG, fx, lp, lock) == "waiting_ci"  # الفحوصُ تحمرّ في دورةٍ لاحقة كما في الواقع
+    fx.ci, fx.failed = "red", ["pytest shard 1/8"]
+    assert runner.run_cycle(CFG, fx, lp, lock) == "waiting_ci"
+    assert seen[-1] == "fixing_ci"
+    waits = [e["data"]["waiting"] for e in ledger.load_events(lp) if (e.get("data") or {}).get("waiting")]
+    fixing = next(w for w in waits if w["stage"] == "fixing_ci")
+    assert "جولة 1" in fixing["text"] and "pytest shard 1/8" in fixing["text"]
+    assert _state(lp)["waiting"]["stage"] == "waiting_ci"
+
+
+def test_light_guards_cover_the_static_guards_that_failed_first_ci_rounds():
+    assert {"tests/test_export_inventory.py", "tests/test_app_mode_no_dead_ends.py", "tests/test_grade_row_tint.py",
+            "tests/test_school_identity_not_hardcoded.py", "tests/test_excel_print_footer.py",
+            "tests/test_uploads_are_photo_cleaned.py"} <= set(runner.LIGHT_GUARDS)
+    assert len(runner.LIGHT_GUARDS) == len(set(runner.LIGHT_GUARDS))
+
+
 def test_usage_limit_during_ci_repair_keeps_the_open_pr_in_flight(env):
     lp, lock = env
     _card(lp)
