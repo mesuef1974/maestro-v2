@@ -140,6 +140,14 @@ LIGHT_GUARDS = (
     "tests/test_dark_parity.py",
     "tests/test_contrast_ratios.py",
     "tests/test_identity_reference_fresh.py",
+    # أسقطت الجولةَ الأولى في CI لبطاقات 2026-11-29 الثلاث (001 و002 و003) فأعادت كلٌّ منها جولةَ فحوصٍ كاملة (15–25 دقيقة):
+    # حرّاسٌ تقرأ المصدر، مجموعُها نحو 3 دقائق في الحاوية (قياس 2026-11-29: 182 ث على main)
+    "tests/test_school_identity_not_hardcoded.py",
+    "tests/test_excel_print_footer.py",
+    "tests/test_uploads_are_photo_cleaned.py",
+    "tests/test_app_mode_no_dead_ends.py",
+    "tests/test_export_inventory.py",
+    "tests/test_grade_row_tint.py",
 )
 FAIL_REPORT_CHARS = 300  # من آخر سجلّ فشل في تقرير المالك
 FAIL_NOTE_CHARS = 1500  # ومنه في ملاحظة الدفتر
@@ -2325,6 +2333,10 @@ def repair_ci(card: dict, cfg: dict, fx: Effects, lpath, tree: str, branch: str,
         raise RunnerError(f"فحوصُ CI حمراء على الطلب {pr}: {'، '.join(failed)[:300]}")
     model, _, budget = _tiers(cfg, card)[-1]
     rules = [Path(f).read_text(encoding="utf-8")[:3000] for f in card.get("rules") or [] if Path(f).is_file()]
+    # بدءُ الإصلاح يُكتب قبل تشغيل النموذج: كان الدفترُ يسجّل نهايتَه وحدَها فتبدو البطاقةُ واقفةً دقائقَ وهي تعمل (003، 2026-11-29)
+    fixing = {"stage": "fixing_ci", "text": f"يصلح فحوص CI (جولة {done + 1}): {'، '.join(failed)[:120]}", "since": int(time.time())}
+    card["waiting"] = fixing
+    ledger.append_event("update", cid, {"waiting": fixing}, lpath)
     log = fx.ci_log(tree, pr) or "، ".join(failed)
     res = fx.run_model(tree, brief(card, rules, log, fx.branch_diff(tree)), model, budget)
     record_run(cid, f"{model} إصلاح CI {done + 1}", res, lpath)
