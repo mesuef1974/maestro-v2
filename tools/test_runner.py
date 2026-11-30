@@ -60,6 +60,7 @@ class Fake(runner.Effects):
     def failed_checks(self, tree, pr): return "Ruff"
     def failed_names(self, tree, pr): return list(getattr(self, "failed", ["Ruff"])) if self.ci == "red" else []
     def infra_runs(self, tree, pr): return dict(getattr(self, "cancelled", {})) if self.ci == "red" else {}
+    def main_red(self, tree, oid): return dict(getattr(self, "main_infra", {})), list(getattr(self, "main_real", []))
     def seed_script(self, tree, prompt):
         self.seed_prompts = getattr(self, "seed_prompts", []) + [prompt]
         q = getattr(self, "seed_q", ["```python" + chr(10) + "print(1)" + chr(10) + "```"])
@@ -496,6 +497,35 @@ def test_deploy_timeout_reports_merged_not_deployed_without_rollback(env, monkey
     monkeypatch.setattr(runner.time, "time", lambda: real() + runner.DEPLOY_WAIT_S + 5)
     assert runner.run_cycle(CFG, fx, lp, lock) == "merged" and not rolled
     assert "ولم تُنشر" in runner.OWNER_QUEUE.read_text(encoding="utf-8") and _state(lp)["state"] == "merged"
+
+
+def test_infra_red_on_main_after_merge_is_rerun_once(env):
+    """فحصُ main سقط بعطل بنيةٍ بعد الدمج: يُعاد مرّةً بلا نموذج، ولا يتكرّر في الدورة التالية (004، 2026-11-30)."""
+    lp, lock = env
+    _card(lp)
+    fx = Fake()
+    fx.prod, fx.main_infra = "old0000", {"pip-audit": "55"}
+    assert runner.run_cycle(CFG, fx, lp, lock) == "waiting_deploy" and fx.reruns == ["55"]
+    assert runner.run_cycle(CFG, fx, lp, lock) == "waiting_deploy" and fx.reruns == ["55"]
+    assert any("عطل بنية في فحوص main" in e["data"].get("text", "") for e in ledger.load_events(lp))
+    fx.prod = "oid1"
+    assert runner.run_cycle(CFG, fx, lp, lock) == "published"
+
+
+def test_real_red_on_main_after_merge_is_reported_to_the_owner_at_once(env):
+    lp, lock = env
+    _card(lp)
+    fx = Fake()
+    fx.prod, fx.main_real, fx.main_infra = "old0000", ["Bandit"], {"pip-audit": "55"}
+    assert runner.run_cycle(CFG, fx, lp, lock) == "waiting_deploy" and not getattr(fx, "reruns", [])
+    queue = runner.OWNER_QUEUE.read_text(encoding="utf-8")
+    assert "فحوصُ main حمراء" in queue and "Bandit" in queue
+    runner.run_cycle(CFG, fx, lp, lock)
+    assert runner.OWNER_QUEUE.read_text(encoding="utf-8").count("فحوصُ main حمراء") == 1
+
+
+def test_apt_index_failure_counts_as_infra_not_code():
+    assert runner.NETWORK_SIGN.search("E: Unable to locate package libcairo2-dev")
 
 
 def test_unhealthy_new_commit_rolls_back_but_old_commit_does_not(env):

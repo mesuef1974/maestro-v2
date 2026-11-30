@@ -1534,6 +1534,27 @@ class Effects:
         path = self.main_file(".github/workflows/visual-snapshots.yml")
         return bool(path) and VISUAL_ON_LABEL.search(Path(path).read_text(encoding="utf-8")) is not None
 
+    def main_red(self, tree: str, oid: str) -> tuple[dict[str, str], list[str]]:
+        """فحوصُ commit الدمج على main: (وظائفُ عطل البنية ورقمُ تشغيلها، أسماءُ ما سقط سقوطًا حقيقيًّا).
+
+        Railway لا ينشر commit فحوصُه حمراء (النشرُ يظهر SKIPPED)، فأحمرُ main بعد الدمج يوقف النشر صامتًا."""
+        out = sh(["gh", "api", f"repos/{{owner}}/{{repo}}/commits/{oid}/check-runs?per_page=100"], tree).stdout
+        try:
+            rows = (json.loads(out or "{}") or {}).get("check_runs", [])
+        except (ValueError, AttributeError):
+            return {}, []
+        infra, failed = {}, {}
+        for row in rows:
+            m = re.search(r"/runs/(\d+)", row.get("details_url") or "")
+            concl, name = row.get("conclusion"), str(row.get("name", ""))
+            if m and concl in ("cancelled", "timed_out"):
+                infra[name] = m.group(1)
+            elif concl == "failure":
+                failed[name] = m.group(1) if m else ""
+        for run in sorted({r for r in failed.values() if r}):
+            infra.update({n: run for n in self.infra_jobs(tree, run) if failed.get(n) == run})
+        return infra, sorted(n for n in failed if n not in infra and n not in DERIVED_CHECKS)
+
     def rerun_failed(self, tree: str, run_id: str) -> bool:
         return sh(["gh", "run", "rerun", run_id, "--failed"], tree).returncode == 0
 
@@ -2493,7 +2514,8 @@ SECRETS_BASELINE = ".secrets.baseline"
 BASELINE_TRIES = 8
 BASELINE_UPDATED = "The baseline file was updated"
 CI_RERUN_MAX = 1  # إعادةُ عطل البنية؛ بعدها علّةُ CI لا يصلحها النموذج
-NETWORK_SIGN = re.compile(r"Temporary failure resolving|Could not resolve host|Name or service not known|TLS handshake timeout|toomanyrequests")
+# «Unable to locate package»: فهرسُ حزم خادم CI ناقص (apt)، أسقط فحصَ الأمان على main وأوقف نشرَ 004 (2026-11-30)
+NETWORK_SIGN = re.compile(r"Temporary failure resolving|Could not resolve host|Name or service not known|TLS handshake timeout|toomanyrequests|E: Unable to locate package|E: Failed to fetch")
 CODE_FAIL_SIGN = re.compile(r"FAILED tests/|=+ FAILURES =+|AssertionError")  # اختبارٌ سقط: ليس عطلَ شبكةٍ ولو ظهرت علامتُها في السجلّ
 NETWORK_JOBS_MAX = 30  # سقفُ ما يُجلب سجلُّه في تشغيلٍ واحد
 VISUAL_CHECK = "لقطات الهويّة"  # اسمُ فحص CI (visual-snapshots.yml)
@@ -2608,6 +2630,17 @@ def merge_and_publish(card: dict, fx: Effects, lpath, tree: str, pr: int, r_stag
         if fx.rollback(resume_.get("good", ""), f"فشل فحص الصحة بعد {cid}"):
             raise RunnerError(f"فشل فحصُ الصحّة بعد النشر فأُطلق التراجعُ الآليّ إلى {resume_.get('good', '')[:8]} (الطلب {pr})")
         raise RunnerError(f"فشل فحصُ الصحّة بعد النشر ولا تراجعَ آليّ مضبوط (الطلب {pr})")
+    if oid and not resume_.get("main_red_seen"):
+        infra, real = fx.main_red(tree, oid)
+        if infra or real:  # مرّةً واحدة: 004 دُمجت وانتظرت 120 دقيقة صامتةً وفحصُ main أحمر بعطل حزم النظام (2026-11-30)
+            resume_["main_red_seen"] = 1
+            names = "، ".join([*real, *infra])[:200]
+            if real:
+                refer(cid, f"دُمجت (الطلب {pr}) وفحوصُ main حمراء فالنشرُ متوقّف: {names}")
+                ledger.append_event("note", cid, {"text": f"[مشغّل] فحوصُ main حمراء بعد الدمج، النشرُ متوقّف: {names}", "by": BY}, lpath)
+            else:
+                ok = [fx.rerun_failed(tree, run) for run in sorted(set(infra.values()))]
+                ledger.append_event("note", cid, {"text": f"[مشغّل] عطل بنية في فحوص main بعد الدمج، أُعيدت: {names}{'' if all(ok) else ' (تعذّرت الإعادة)'}", "by": BY}, lpath)
     if now() - _since(card, "deploy_wait", now) > DEPLOY_WAIT_S:
         refer(cid, f"دُمجت (الطلب {pr}) ولم تُنشر خلال 120 دقيقة؛ الإنتاج على {prod[:8] or '؟'}")  # تقريرٌ فقط: لا تراجع ولا إغلاق
         ledger.append_event("update", cid, {"runner_resume": None}, lpath)
@@ -2896,7 +2929,7 @@ def reopen_card(cid: str, fx: Effects | None = None, lpath=None) -> tuple[bool, 
     fx.restore_tree(r["branch"], r["tree"])
     # الطلبُ OPEN فلم يُدمج: مرحلةُ ما بعد الدمج وساعتُها القديمة تُسقطان، وإلا انقضت مهلةُ الساعة في أوّل دورة (002، 2026-11-16)
     # عدّادُ محاولات الرفض يُسقط معها وإلا أُغلقت عند أوّل رفضٍ بعد الاستئناف؛ وأسبابُ السقوط (revise_fail) تبقى ليراها النموذج (003، 2026-11-17)
-    stale = ("ci_fixes", "ci_fp", "ci_fp_head", "revisions", "revise_tries", "stage", "merged_wait_since", "deploy_wait_since", "oid")
+    stale = ("ci_fixes", "ci_fp", "ci_fp_head", "revisions", "revise_tries", "stage", "merged_wait_since", "deploy_wait_since", "oid", "main_red_seen")
     r = {k: v for k, v in r.items() if k not in stale}
     ledger.append_event("note", cid, {"text": f"[مالك] استئناف على الطلب {r['pr']}", "by": "owner"}, lpath)
     ledger.append_event("update", cid, {"runner_hold": False, "runner_resume": r, "waiting": None}, lpath)
