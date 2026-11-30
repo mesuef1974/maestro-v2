@@ -90,3 +90,28 @@ def test_clean_push_has_no_force_and_keeps_the_same_branch(monkeypatch):
 def test_dry_never_pushes(monkeypatch):
     code, fake, _ = _run(monkeypatch, ["--dry"], branch="b\n", **{"rev-list": "a\n"})
     assert code == 0 and not any(c[0] == "push" for c in fake.calls)
+
+
+def _rejected(monkeypatch, remote_sha):
+    """الدفعُ مرفوض، والبعيدُ يحمل remote_sha على الفرع."""
+    stops = []
+
+    def fake(*args):
+        out = {"branch": "b\n", "rev-list": "a\n", "rev-parse": "abc123\n", "ls-remote": f"{remote_sha}\trefs/heads/b\n" if remote_sha else ""}
+        code = 1 if args[0] == "push" else 0
+        return dp.subprocess.CompletedProcess(args, code, out.get(args[0], ""), "cannot lock ref" if code else "")
+
+    monkeypatch.setattr(dp, "git", fake)
+    monkeypatch.setattr(dp, "stop", lambda msg, code: stops.append(msg) or code)
+    return dp.main([]), stops
+
+
+def test_rejected_push_is_quiet_when_remote_already_has_head(monkeypatch):
+    code, stops = _rejected(monkeypatch, "abc123")
+    assert code == 0 and not stops
+
+
+def test_rejected_push_still_reports_when_remote_differs_or_is_missing(monkeypatch):
+    for sha in ("fff999", ""):
+        code, stops = _rejected(monkeypatch, sha)
+        assert code == 2 and stops

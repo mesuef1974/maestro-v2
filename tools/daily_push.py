@@ -82,6 +82,13 @@ def scan_outgoing(revs: list[str]) -> list[str]:
     return sorted(set(found))
 
 
+def remote_has_head(branch: str) -> bool:
+    """هل مرجعُ الفرع على البعيد هو HEAD نفسُه؟ يُسأل البعيدُ مباشرةً لا المرجعُ المحلّيّ المتتبِّع."""
+    head = git("rev-parse", "HEAD").stdout.strip()
+    remote = git("ls-remote", REMOTE, f"refs/heads/{branch}")
+    return bool(head) and not remote.returncode and remote.stdout.split()[:1] == [head]
+
+
 def stop(message: str, code: int) -> int:
     print(message)
     sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -116,6 +123,10 @@ def main(argv: list[str] | None = None) -> int:
         print(f"نظيف: {count} commit جاهزة، بلا دفع")
         return 0
     pushed = git("push", REMOTE, f"HEAD:refs/heads/{branch}")
+    if pushed.returncode and remote_has_head(branch):
+        # دفعةٌ أخرى (يدويّة أو gh) سبقت الخطّافَ إلى المرجع نفسه: الإيداعُ وصل، فلا فشلَ ولا سطرَ في الطابور.
+        print(f"مدفوعٌ من قبل: {REMOTE}/{branch} على الإيداع نفسه")
+        return 0
     if pushed.returncode:
         return stop(f"الدفع اليومي فشل: {pushed.stderr.strip()[-300:]}", 2)
     print(f"دُفع {count} commit إلى {REMOTE}/{branch}")
