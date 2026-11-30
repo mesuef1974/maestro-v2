@@ -22,7 +22,8 @@ def test_secrets_and_personal_data_are_caught():
 
 def test_clean_lines_pass():
     for line in ["Co-Authored-By: Claude <noreply@anthropic.com>", "user@example.com رقم 123456789", "ts = 1730000000000",
-                 'password = os.environ["X"]', "postgres://u:{pw}@db/x"]:
+                 'password = os.environ["X"]', "postgres://u:{pw}@db/x",
+                 "+@pytest.fixture", "+    @transaction.atomic", "leadership--dashboard@menu.png", 'national_id="2900000' + '0002"']:
         assert dp.scan_line(line) == [], line
 
 
@@ -64,6 +65,16 @@ def _run(monkeypatch, argv=(), **out):
 def test_main_branch_is_never_pushed(monkeypatch):
     code, fake, stops = _run(monkeypatch, branch="main\n", **{"rev-list": "a\n"})
     assert code == 2 and stops and not any(c[0] == "push" for c in fake.calls)
+
+
+def test_main_level_with_remote_is_quiet(monkeypatch):
+    code, fake, stops = _run(monkeypatch, branch="main\n")
+    assert code == 0 and not stops and not any(c[0] == "push" for c in fake.calls)
+
+
+def test_work_tree_falls_back_to_root_outside_the_repo(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    assert dp.work_tree() == dp.ROOT
 
 
 def test_a_hit_stops_before_push(monkeypatch):
