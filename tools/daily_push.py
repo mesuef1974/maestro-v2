@@ -14,7 +14,10 @@ ROOT = Path(__file__).resolve().parent.parent
 REMOTE = "origin"
 PROTECTED = ("main", "master")
 SAFE_EMAIL = re.compile(r"@(?:[\w.-]*\.)?(?:example\.(?:com|org|net|test)|anthropic\.com|users\.noreply\.github\.com)$", re.I)
-EMAIL = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
+# البريدُ يبدأ بحرفٍ أو رقم: «+» أوّلَ سطرِ الفرق يليها مزخرِفُ بايثون (@pytest.fixture) ليست بريداً.
+EMAIL = re.compile(r"(?<![\w.+-])[A-Za-z0-9][\w.+-]*@[\w-]+(?:\.[\w-]+)+")
+# آخرُ المقطع امتدادُ ملفّ: اسمُ لقطةٍ مثل «page@menu.png» لا بريد.
+FILE_EXT = re.compile(r"(?i)\.(?:png|jpe?g|gif|svg|webp|ico|pdf|html?|css|js|ts|json|py|md|txt|ya?ml|csv|xlsx?)$")
 RULES = {
     "مفتاح خاصّ": re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY"),
     "رمز GitHub": re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{30,}|github_pat_\w{30,})"),
@@ -23,20 +26,38 @@ RULES = {
     "مفتاح Slack": re.compile(r"\bxox[abprs]-[\w-]{10,}"),
     "رابط بكلمة مرور": re.compile(r"\b[a-z][a-z0-9+]*://[^\s:/@]+:[^\s:/@{}$<]+@"),
     "كلمة مرور صريحة": re.compile(r"(?i)\b(?:password|passwd|secret|api_?key|token)\b\s*[=:]\s*[\"'][^\"'\s{}$<]{8,}[\"']"),
-    "رقم شخصيّ قطريّ": re.compile(r"(?<![\w.-])[23]\d{10}(?![\w.-])"),
+    # الخاناتُ 4–6 رمزُ الدولة، و«000» ليس دولة: أرقامُ الاختبار الوهميّة (2900000xxxx) لا تُعدّ.
+    "رقم شخصيّ قطريّ": re.compile(r"(?<![\w.-])[23]\d{2}(?!000)\d{8}(?![\w.-])"),
     "هاتف قطريّ": re.compile(r"(?:\+|00)974[ -]?\d{8}\b"),
 }
 BAD_FILE = re.compile(r"(?i)(?:^|/)(?:\.env(?:\..+)?|.*\.pem|.*\.key|.*\.p12|local_preview_pw\.txt|\.preview_accounts\.env|events\.jsonl)$")
 
 
+def work_tree() -> Path:
+    """شجرةُ الإيداع نفسُها: الخطّافُ مشتركٌ بين الأشجار، والجذرُ يبقى على main فيُنذر كذباً عن إيداعٍ في شجرةٍ أخرى."""
+    here = Path.cwd()
+    try:
+        out = subprocess.run(["git", "rev-parse", "--path-format=absolute", "--git-common-dir", "--show-toplevel"],  # noqa: S603, S607
+                             cwd=here, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return ROOT
+    lines = out.stdout.splitlines()
+    if out.returncode or len(lines) < 2 or Path(lines[0]).resolve() != (ROOT / ".git").resolve():
+        return ROOT
+    return Path(lines[1])
+
+
+WORK = work_tree()
+
+
 def git(*args: str) -> subprocess.CompletedProcess:
-    return subprocess.run(["git", *args], cwd=ROOT, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=300)  # noqa: S603, S607
+    return subprocess.run(["git", *args], cwd=WORK, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=300)  # noqa: S603, S607
 
 
 def scan_line(line: str) -> list[str]:
     """أسماءُ القواعد لا القيم: التقريرُ نفسُه لا يجوز أن يحمل السرّ."""
     hits = [name for name, rule in RULES.items() if rule.search(line)]
-    if any(not SAFE_EMAIL.search(m) for m in EMAIL.findall(line)):
+    if any(not SAFE_EMAIL.search(m) and not FILE_EXT.search(m) for m in EMAIL.findall(line)):
         hits.append("بريد إلكترونيّ")
     return hits
 
@@ -75,6 +96,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--dry", action="store_true", help="فحصٌ بلا دفع")
     args = ap.parse_args(argv)
     branch = git("branch", "--show-current").stdout.strip()
+    if branch in PROTECTED and not git("rev-list", "HEAD", "--not", f"--remotes={REMOTE}").stdout.split():
+        print("لا جديد")  # main مطابقٌ للبعيد (بعد دمجٍ وسحب): لا شيءَ يخرج ولا سطرَ في الطابور
+        return 0
     if not branch or branch in PROTECTED:
         return stop(f"الدفع اليومي توقّف: الفرع «{branch or 'بلا فرع'}» لا يُدفع", 2)
     fetched = git("fetch", REMOTE)
