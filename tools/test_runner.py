@@ -2534,6 +2534,16 @@ def test_sibling_rule_skips_the_personal_user_menu_and_names_the_snippet():
     assert runner.menu_sibling_gap("behavior/statistics/", BEHAVIOR_URLS, user) == []
 
 
+def test_sibling_gap_names_the_line_inside_the_menu_and_the_link_that_does_not_count():
+    """W-20261130-006: الرابط في الشريط العلويّ جعل المنفّذ يعدّ المطلوب موجوداً؛ الرسالة تسمّي سطر القائمة وسطر الرابط الخارج عنها."""
+    top = "<nav>" + chr(10) + "<a href=" + chr(34) + "{% url 'behavior:statistics' %}" + chr(34) + ">x</a>" + chr(10) + "</nav>" + chr(10)
+    menus = top + MENUS.replace("{% url 'behavior:statistics' %}", "{% url 'behavior:other' %}")
+    gap = runner.menu_sibling_gap("behavior/statistics/", BEHAVIOR_URLS, menus)
+    assert len(gap) == 1 and "m-sa (آخر رابط behavior فيها عند السطر 4)" in gap[0] and "m-sw (آخر رابط behavior فيها عند السطر 5)" in gap[0]
+    assert "الرابط الموجود عند السطر 2 خارج هذه القوائم" in gap[0]
+    assert "خارج هذه القوائم" not in runner.menu_sibling_gap("behavior/statistics/", BEHAVIOR_URLS, menus.replace(top, ""))[0]
+
+
 def test_sibling_rule_skips_detail_pages_and_unknown_apps():
     assert runner.menu_sibling_gap("behavior/student/1/", BEHAVIOR_URLS, MENUS) == []
     assert runner.menu_sibling_gap("behavior/statistics/", "", MENUS) == []

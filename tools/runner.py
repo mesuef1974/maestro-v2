@@ -367,15 +367,20 @@ def menu_sibling_gap(page: str, urls_src: str, menu: str) -> list[str]:
     if not names:
         return []
     link = re.compile(f":{names[0]}['\"]")
-    gaps = []
-    for chunk in menu.split('class="sd-menu')[1:]:
+    gaps, pos, sep = [], 0, 'class="sd-menu'
+    for n, chunk in enumerate(menu.split(sep)):
+        start, pos = pos, pos + len(chunk) + len(sep)
         box = re.search(r'id="([\w-]+)"', chunk)
-        if box and box.group(1) in PERSONAL_MENUS:
+        if not n or (box and box.group(1) in PERSONAL_MENUS):
             continue  # قائمةُ المستخدم الشخصيّة ليست قسمًا: فيها روابطُ تطبيقاتٍ لصاحبها وحده (W-20261108-006 أُغلقت خمسَ جولاتٍ عليها)
         if f"'{ns}:" in chunk and not link.search(chunk):
-            gaps.append(box.group(1) if box else "?")
+            at = menu.count("\n", 0, start + chunk.rindex(f"'{ns}:")) + 1
+            gaps.append(f"{box.group(1) if box else '?'} (آخر رابط {ns} فيها عند السطر {at})")
+    # المنفّذ بحث عن اسم المسار في الملفّ كلّه فوجده في الشريط العلويّ وعدّه كافياً ولم يعدّل (W-20261130-006 أُغلقت بتذبذب): يُسمّى له السطران
+    seen = link.search(menu)
+    extra = f"؛ الرابط الموجود عند السطر {menu.count('\n', 0, seen.start()) + 1} خارج هذه القوائم فلا يُغني عنها" if seen else ""
     snippet = f"{{% if request.user|can_open:\"{ns}:{names[0]}\" %}}<a href=\"{{% url '{ns}:{names[0]}' %}}\">…</a>{{% endif %}}"
-    return [f"الصفحة /{'/'.join(parts)}/ لا تُفتح من القوائم {', '.join(gaps)} وفيها روابط {ns}: أضف رابطها في {MENU_FILE} داخل كلٍّ منها بجانب روابط {ns} هذه بالصيغة {snippet}"] if gaps else []
+    return [f"الصفحة /{'/'.join(parts)}/ لا تُفتح من القوائم {', '.join(gaps)} وفيها روابط {ns}: أضف رابطها في {MENU_FILE} داخل كلٍّ منها بجانب روابط {ns} هذه بالصيغة {snippet}{extra}"] if gaps else []
 
 
 IMAGE_EXT = (".png", ".jpg", ".jpeg")
