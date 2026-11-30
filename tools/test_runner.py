@@ -499,6 +499,27 @@ def test_deploy_timeout_reports_merged_not_deployed_without_rollback(env, monkey
     assert "ولم تُنشر" in runner.OWNER_QUEUE.read_text(encoding="utf-8") and _state(lp)["state"] == "merged"
 
 
+def test_a_deploy_that_lands_after_the_timeout_is_recorded_as_published(env, monkeypatch):
+    """انقضت المهلةُ والبطاقةُ «دُمجت»، ثمّ ظهر النشر: تُسجَّل «منشورة» بلا يد (W-20261129-004)."""
+    lp, lock = env
+    _card(lp)
+    fx = Fake()
+    fx.prod = "old0000"
+    runner.run_cycle(CFG, fx, lp, lock)
+    real = runner.time.time
+    monkeypatch.setattr(runner.time, "time", lambda: real() + runner.DEPLOY_WAIT_S + 5)
+    assert runner.run_cycle(CFG, fx, lp, lock) == "merged"
+    runner.run_cycle(CFG, fx, lp, lock)
+    assert _state(lp)["state"] == "merged"  # الإنتاجُ لم يتحرّك: لا إغلاقَ بالظنّ
+    fx.prod, fx.is_healthy = "oid1", False
+    runner.run_cycle(CFG, fx, lp, lock)
+    assert _state(lp)["state"] == "merged"  # نشرٌ غيرُ سليمٍ لا يُسجَّل
+    fx.is_healthy = True
+    runner.run_cycle(CFG, fx, lp, lock)
+    assert _state(lp)["state"] == "published"
+    assert any("بعد انقضاء المهلة" in e["data"].get("text", "") for e in ledger.load_events(lp))
+
+
 def test_infra_red_on_main_after_merge_is_rerun_once(env):
     """فحصُ main سقط بعطل بنيةٍ بعد الدمج: يُعاد مرّةً بلا نموذج، ولا يتكرّر في الدورة التالية (004، 2026-11-30)."""
     lp, lock = env

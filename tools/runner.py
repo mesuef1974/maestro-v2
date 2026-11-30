@@ -2650,6 +2650,27 @@ def merge_and_publish(card: dict, fx: Effects, lpath, tree: str, pr: int, r_stag
     return "waiting_deploy"
 
 
+def settle_late_deploys(fx: Effects, lpath=None) -> list[str]:
+    """بطاقةٌ دُمجت وانقضت مهلةُ النشر ثمّ نُشرت لاحقاً تُسجَّل «منشورة»، فلا تبقى «دُمجت» إلى الأبد وميزانُ يعدّ ساعاتِها
+    (W-20261129-004 بقيت 17 ساعةً «البطاقةَ الآن» والإنتاجُ يحملها). الصحّةُ تُقرأ مرّةً واحدةً وفقط إن وُجدت عالقة."""
+    events = ledger.load_events(lpath)
+    stuck = [i for i in ledger.reduce_state(events).values() if i.get("state") == "merged" and not i.get("runner_resume")]
+    if not stuck:
+        return []
+    prod, healthy = fx.prod_status()
+    if not (prod and healthy):
+        return []
+    oids = {e["id"]: e["data"]["merge_commit"] for e in events if e["kind"] == "state" and e["data"].get("merge_commit")}
+    done = []
+    for card in stuck:
+        oid = oids.get(card["id"], "")
+        if oid and fx.contains(str(HERE), oid, prod):
+            ledger.append_event("note", card["id"], {"text": f"[مشغّل] ظهر النشرُ بعد انقضاء المهلة: الإنتاجُ على {prod[:8]} ويحمل الدمج", "by": BY}, lpath)
+            ledger.append_event("state", card["id"], {"state": "published", "by": BY}, lpath)
+            done.append(card["id"])
+    return done
+
+
 def _tiers(cfg: dict, card: dict) -> list[tuple[str, int, float]]:
     """سلّم النماذج للبطاقة: نموذجُ وسمها ثمّ (هايكو فقط) سونيت؛ الأعلى لا يُستعمل آليّاً."""
     model, max_turns, budget = size_row(cfg, card["runner_size"])
@@ -3055,6 +3076,7 @@ def run_cycle(cfg: dict | None = None, fx: Effects | None = None, lpath=None, lo
         try:
             for waiting in inflight(ledger.reduce_state(ledger.load_events(lpath))):
                 out = resume(waiting, cfg, fx, lpath)
+            settle_late_deploys(fx, lpath)
             items = ledger.reduce_state(ledger.load_events(lpath))
             if sum(not awaiting_owner(i) for i in inflight(items)) >= MAX_INFLIGHT:
                 return out
