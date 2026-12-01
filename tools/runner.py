@@ -2423,6 +2423,7 @@ def repair_ci(card: dict, cfg: dict, fx: Effects, lpath, tree: str, branch: str,
     require_preview(card, files, lpath)
     head = fx.commit_push(tree, branch, files, f"{cid}: إصلاح فحوص CI")
     r["head"] = head
+    note_files(r, files)
     card["runner_resume"] = r
     ledger.append_event("update", cid, {"runner_resume": r}, lpath)
     if card.get("approval") == "معاينة":  # ما عاينه المالك تغيّر: لا يسري اعتمادُه على الرأس الجديد
@@ -2479,6 +2480,7 @@ def revise_rejected(card: dict, cfg: dict, fx: Effects, lpath, tree: str, branch
     r["revisions"] = done + 1  # الجولةُ تُحسب حين تبلغ المالكَ معاينةٌ جديدة لا حين يحاول النموذج
     require_preview(card, files, lpath)
     r["head"] = fx.commit_push(tree, branch, files, f"{cid}: تعديلٌ بعد رفض المعاينة")
+    note_files(r, files)
     card["runner_resume"] = r
     ledger.append_event("update", cid, {"runner_resume": r, "preview_rejected": "", "preview_approved": False, "preview_seen": ""}, lpath)
     ledger.append_event("note", cid, {"text": f"[مشغّل] عُدّل الطلب {pr} بعد رفضك وأُعيد إلى الفحوص والمعاينة", "by": BY}, lpath)
@@ -2502,12 +2504,34 @@ def awaiting_owner(card: dict) -> bool:
     return shown or held or owner_merge
 
 
+def menu_bound(card: dict) -> bool:
+    """قبل تشغيلها: قد تلمس القائمةَ إن أعلنتها، أو كانت لها صفحةٌ يُطلب رابطُها، أو لم تُعلن نطاقًا."""
+    declared = card.get("scope_files") or []
+    return MENU_FILE in declared or bool(card.get("scope_page")) or not declared
+
+
+def touched_menu(card: dict) -> bool:
+    """بطاقةٌ جارية لمست القائمةَ فعلًا في طلبها أو أعلنتها."""
+    return MENU_FILE in ((card.get("runner_resume") or {}).get("files") or []) or MENU_FILE in (card.get("scope_files") or [])
+
+
+def note_files(resume_: dict, files: list[str]) -> None:
+    """ملفّاتُ الطلب تتراكم مع كلّ إيداعٍ للبطاقة، فيعرف الاختيارُ ما لمسته فعلًا لا ما أعلنته فقط."""
+    resume_["files"] = sorted(set(resume_.get("files") or []) | set(files))
+
+
 def clashes(card: dict, active: list[dict]) -> bool:
-    """ملفٌّ مشتركٌ مع بطاقةٍ جارية يعني تعارضاً؛ وما لا تُعرف ملفّاته لا يبدأ مع بطاقةٍ عاملة ولا تبدأ بطاقةٌ بجانبه."""
+    """ملفٌّ مشتركٌ مع بطاقةٍ جارية يعني تعارضاً؛ وما لا تُعرف ملفّاته لا يبدأ مع بطاقةٍ عاملة ولا تبدأ بطاقةٌ بجانبه.
+
+    والقائمة (MENU_FILE) يلمسها رابطُ كلّ صفحةٍ جديدة ولو لم تُعلن: W-20261130-014 اعتمدها المالك على 8500 ثمّ أُغلقت
+    بتعارضٍ فيها مع CLN-08 وCLN-17 الجاريتين معها، فأُعيدت من أوّلها بمعاينةٍ ثانية. فما قد يلمسها ينتظر دمجَ مَن لمسها،
+    ولو كانت تلك معروضةً على المالك."""
     mine = set(card.get("scope_files") or [])
     for other in active:
         theirs = set(other.get("scope_files") or [])
         if mine & theirs or ((not mine or not theirs) and not awaiting_owner(other)):
+            return True
+        if menu_bound(card) and touched_menu(other):
             return True
     return False
 
@@ -2847,6 +2871,7 @@ def process(card: dict, cfg: dict, fx: Effects, lpath=None) -> str:
             for old_pr in (n for c in (cid, *earlier_attempts(card, lpath)) for n in fx.close_old_prs(tree, c, pr)):
                 ledger.append_event("note", cid, {"text": f"[مشغّل] أُغلق الطلب القديم #{old_pr}: حلّ محلّه #{pr}", "by": BY}, lpath)
             card["runner_resume"] = {"pr": pr, "branch": branch, "head": head, "tree": tree, "spent": spent}
+            note_files(card["runner_resume"], files)
             ledger.append_event("update", cid, {"pr": pr, "runner_resume": card["runner_resume"]}, lpath)
             out = finish(card, cfg, fx, lpath, tree, branch, head, pr)
             keep = out.startswith("waiting")
