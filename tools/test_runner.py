@@ -2348,6 +2348,52 @@ def test_unknown_scope_card_awaiting_owner_blocks_nothing():
     assert not runner.clashes({"scope_files": []}, [waiting])
 
 
+# ── القائمة: بطاقتان لا تلمسانها معًا (W-20261130-014 أُغلقت بعد اعتماد المالك بتعارضٍ فيها، 2026-12-01) ──
+def _menu_toucher(**extra):
+    other = _running("a", ["clinic/views.py"], approval="معاينة", preview_seen="h1", **extra)
+    other["runner_resume"]["files"] = ["clinic/views.py", runner.MENU_FILE]
+    return other
+
+
+def test_a_page_card_waits_for_a_card_that_touched_the_menu_even_while_shown_to_owner():
+    page_card = {"scope_files": ["clinic/urls.py"], "scope_page": "/clinic/statistics/"}
+    assert runner.clashes(page_card, [_menu_toucher()])
+
+
+def test_a_card_declaring_the_menu_or_no_scope_waits_too():
+    assert runner.clashes({"scope_files": [runner.MENU_FILE]}, [_menu_toucher()])
+    assert runner.clashes({"scope_files": []}, [_menu_toucher()])
+
+
+def test_a_card_without_page_or_menu_runs_beside_the_menu_card():
+    assert not runner.clashes({"scope_files": ["clinic/supplies.py"]}, [_menu_toucher()])
+
+
+def test_a_page_card_runs_beside_a_card_that_left_the_menu_alone():
+    other = _running("a", ["clinic/views.py"], approval="معاينة", preview_seen="h1")
+    other["runner_resume"]["files"] = ["clinic/views.py"]
+    assert not runner.clashes({"scope_files": ["clinic/urls.py"], "scope_page": "/clinic/x/"}, [other])
+
+
+def test_a_declared_menu_counts_before_its_files_are_known():
+    other = _running("a", ["clinic/dashboard.html", runner.MENU_FILE])
+    assert runner.clashes({"scope_files": ["clinic/urls.py"], "scope_page": "/clinic/x/"}, [other])
+
+
+def test_pr_files_accumulate_across_commits():
+    r = {"files": ["b.py"]}
+    runner.note_files(r, ["a.py", "b.py"])
+    assert r["files"] == ["a.py", "b.py"]
+
+
+def test_opened_pr_records_its_files(env):
+    lp, lock = env
+    _card(lp)
+    runner.run_cycle(CFG, Fake(files=("a.py", runner.MENU_FILE)), lp, lock)
+    opened = next(e["data"]["runner_resume"] for e in ledger.load_events(lp) if (e.get("data") or {}).get("pr"))
+    assert opened["files"] == sorted(["a.py", runner.MENU_FILE])
+
+
 class VisualRed(Fake):
     """فحصُ اللقطات أحمرُ بفرق صفحات؛ وبعد الوسم يخضرّ."""
 
