@@ -1712,6 +1712,38 @@ def test_approved_card_merges_and_its_pin_is_released(env):
     assert fx.merged
 
 
+def test_second_approval_records_nothing_and_says_it_was_approved(env):
+    """اعتمادٌ مكرَّر قبل الدمج لا يكتب حدثًا ثانيًا ويقول إنه سبق (ميزان ثم الطرفية، 2026-12-01)."""
+    lp, lock = env
+    _preview_card(lp)
+    fx = Fake()
+    runner.run_cycle(CFG, fx, lp, lock)
+    runner.run_cycle(CFG, fx, lp, lock)
+    assert runner.decide_preview("W-20261104-901", True, lpath=lp)[0]
+    before = len(ledger.load_events(lp))
+    ok, text = runner.decide_preview("W-20261104-901", True, lpath=lp)
+    assert ok and "سبق اعتمادها" in text and "دورته التالية" not in text
+    assert len(ledger.load_events(lp)) == before
+
+
+def test_decision_after_merge_is_refused_and_records_nothing(env):
+    """بعد الدمج لا اعتماد يَعِد بدمجٍ ثانٍ ولا رفض يَعِد بتعديل؛ والدفتر لا يتغيّر (1577، 2026-12-01)."""
+    lp, lock = env
+    _preview_card(lp)
+    fx = Fake()
+    runner.run_cycle(CFG, fx, lp, lock)
+    runner.run_cycle(CFG, fx, lp, lock)
+    runner.decide_preview("W-20261104-901", True, lpath=lp)
+    for _ in range(3):
+        runner.run_cycle(CFG, fx, lp, lock)
+    assert _state(lp)["state"] in ("merged", "published")
+    before = len(ledger.load_events(lp))
+    for approve, reason in ((True, ""), (False, "تأخّر")):
+        ok, text = runner.decide_preview("W-20261104-901", approve, reason, lp)
+        assert not ok and "اندمج" in text and "دورته التالية" not in text
+    assert len(ledger.load_events(lp)) == before
+
+
 def test_reject_needs_a_reason_then_revises_the_same_pr_without_closing(env):
     """الرفض يعدّل الطلب نفسه بسببه ثم يعيد المعاينة، فلا يُغلق ولا يُبنى طلبٌ جديد (013، 2026-11-09)."""
     lp, lock = env
