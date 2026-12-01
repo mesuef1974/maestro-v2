@@ -1563,6 +1563,30 @@ class Effects:
     def rerun_failed(self, tree: str, run_id: str) -> bool:
         return sh(["gh", "run", "rerun", run_id, "--failed"], tree).returncode == 0
 
+    def deploy_skipped(self, tree: str, oid: str) -> list[str]:
+        """خدماتُ Railway التي تخطّت نشرَ commit الدمج وفحوصُه الآن مكتملةٌ بلا أحمر؛ وإلا قائمةٌ فارغة.
+
+        Railway يحكم عند أوّل اكتمالٍ لفحوص الـcommit فيكتب حالةَ «Skipped - CI check suite failed»، ولا يعود إليه حين
+        تنجح إعادةُ الفحص: دُمجت 003 وأُعيد فحصُها فنجح وبقي الإنتاجُ على القديم (2026-12-01). الفحوصُ الجاريةُ أو
+        الحمراءُ تعيد قائمةً فارغة: الحكمُ بالتخطّي النهائيّ لا يُبنى إلا على فحوصٍ اكتملت خضراء."""
+        api = f"repos/{{owner}}/{{repo}}/commits/{oid}/"
+        try:
+            statuses = json.loads(sh(["gh", "api", api + "statuses?per_page=100"], tree).stdout or "[]")
+            runs = (json.loads(sh(["gh", "api", api + "check-runs?per_page=100"], tree).stdout or "{}") or {}).get("check_runs")
+        except (ValueError, AttributeError):
+            return []
+        if not isinstance(statuses, list) or not isinstance(runs, list) or not runs:
+            return []
+        latest: dict[str, dict] = {}
+        for row in statuses:  # الأحدثُ أوّلًا: أوّلُ ظهورٍ للسياق حالتُه الحاليّة، فنشرٌ لاحقٌ ناجحٌ يمحو التخطّي
+            if isinstance(row, dict):
+                latest.setdefault(str(row.get("context", "")), row)
+        skipped = sorted(ctx.split(" - ")[-1] for ctx, row in latest.items()
+                         if row.get("state") in ("failure", "error") and "skipped" in str(row.get("description", "")).lower())
+        if not skipped or any(r.get("status") != "completed" or r.get("conclusion") in ("failure", "cancelled", "timed_out") for r in runs):
+            return []
+        return skipped
+
     def failed_names(self, tree: str, pr: int) -> list[str]:
         out = sh(["gh", "pr", "checks", str(pr)], tree).stdout
         return [ln.split("\t")[0] for ln in out.splitlines() if "\tfail" in ln or "\tcancel" in ln]
@@ -2654,6 +2678,14 @@ def merge_and_publish(card: dict, fx: Effects, lpath, tree: str, pr: int, r_stag
             else:
                 ok = [fx.rerun_failed(tree, run) for run in sorted(set(infra.values()))]
                 ledger.append_event("note", cid, {"text": f"[مشغّل] عطل بنية في فحوص main بعد الدمج، أُعيدت: {names}{'' if all(ok) else ' (تعذّرت الإعادة)'}", "by": BY}, lpath)
+    if oid and not resume_.get("deploy_skipped_seen"):  # مستقلٌّ عن `main_red_seen`: أحمرُ أُعيد بيدٍ أخرى بين دورتين لا يراه المشغّل والتخطّي باقٍ
+        services = fx.deploy_skipped(tree, oid)
+        if services:  # مرّةً واحدة: 003 أُعيد فحصُها فنجح وRailway كان قد تخطّى نشرَها، فانتظرت صامتةً والإنتاجُ على القديم (2026-12-01)
+            resume_["deploy_skipped_seen"] = 1
+            names = "، ".join(services)[:200]
+            refer(cid, f"دُمجت (الطلب {pr}) وفحوصُ main خضراء الآن، لكنّ Railway تخطّى نشرَها ولا يعود إليه وحدَه. أعِد النشر بيدك لكلّ خدمة ({names}): "
+                       "railway service redeploy --service <الخدمة> --environment production --from-source --yes")
+            ledger.append_event("note", cid, {"text": f"[مشغّل] Railway تخطّى نشرَ الدمج وفحوصُ main خضراء الآن؛ يُنتظر نشرُ المالك بيده: {names}", "by": BY}, lpath)
     if now() - _since(card, "deploy_wait", now) > DEPLOY_WAIT_S:
         refer(cid, f"دُمجت (الطلب {pr}) ولم تُنشر خلال 120 دقيقة؛ الإنتاج على {prod[:8] or '؟'}")  # تقريرٌ فقط: لا تراجع ولا إغلاق
         ledger.append_event("update", cid, {"runner_resume": None}, lpath)

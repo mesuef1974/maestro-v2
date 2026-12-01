@@ -61,6 +61,7 @@ class Fake(runner.Effects):
     def failed_names(self, tree, pr): return list(getattr(self, "failed", ["Ruff"])) if self.ci == "red" else []
     def infra_runs(self, tree, pr): return dict(getattr(self, "cancelled", {})) if self.ci == "red" else {}
     def main_red(self, tree, oid): return dict(getattr(self, "main_infra", {})), list(getattr(self, "main_real", []))
+    def deploy_skipped(self, tree, oid): return list(getattr(self, "skipped", []))
     def seed_script(self, tree, prompt):
         self.seed_prompts = getattr(self, "seed_prompts", []) + [prompt]
         q = getattr(self, "seed_q", ["```python" + chr(10) + "print(1)" + chr(10) + "```"])
@@ -543,6 +544,49 @@ def test_real_red_on_main_after_merge_is_reported_to_the_owner_at_once(env):
     assert "فحوصُ main حمراء" in queue and "Bandit" in queue
     runner.run_cycle(CFG, fx, lp, lock)
     assert runner.OWNER_QUEUE.read_text(encoding="utf-8").count("فحوصُ main حمراء") == 1
+
+
+def test_deploy_skipped_by_railway_after_green_rerun_is_reported_once(env):
+    """أُعيد فحصُ main فنجح وRailway كان قد تخطّى النشر: يُبلَّغ المالكُ بأمر النشر مرّةً واحدة، ثم تُسجَّل «منشورة» حين ينشر (003، 2026-12-01)."""
+    lp, lock = env
+    _card(lp)
+    fx = Fake()
+    fx.prod, fx.main_infra = "old0000", {"Django — Deployment Security Check": "55"}
+    assert runner.run_cycle(CFG, fx, lp, lock) == "waiting_deploy" and fx.reruns == ["55"]
+    assert "تخطّى" not in (runner.OWNER_QUEUE.read_text(encoding="utf-8") if runner.OWNER_QUEUE.is_file() else "")
+    fx.skipped = ["celery-worker", "shschool_mvp"]
+    assert runner.run_cycle(CFG, fx, lp, lock) == "waiting_deploy"
+    assert runner.run_cycle(CFG, fx, lp, lock) == "waiting_deploy"
+    queue = runner.OWNER_QUEUE.read_text(encoding="utf-8")
+    assert queue.count("Railway تخطّى نشرَها") == 1 and "celery-worker، shschool_mvp" in queue
+    assert "railway service redeploy" in queue and "--from-source" in queue
+    assert sum("Railway تخطّى نشرَ الدمج" in e["data"].get("text", "") for e in ledger.load_events(lp)) == 1
+    fx.prod = "oid1"
+    assert runner.run_cycle(CFG, fx, lp, lock) == "published"
+
+
+def _gh_api(statuses, runs):
+    def fake(cmd, *a, **k):
+        body = statuses if "statuses" in cmd[-1] else {"check_runs": runs}
+        return runner.subprocess.CompletedProcess(cmd, 0, runner.json.dumps(body), "")
+    return fake
+
+
+def test_deploy_skipped_reads_railway_statuses_only_when_checks_are_green(monkeypatch):
+    skip = {"state": "failure", "description": "Skipped - CI check suite failed"}
+    statuses = [{**skip, "context": "proj - web"}, {**skip, "context": "proj - celery-worker"}]
+    green = [{"status": "completed", "conclusion": "success"}, {"status": "completed", "conclusion": "skipped"}]
+    fx = runner.Effects(CFG)
+    monkeypatch.setattr(runner, "sh", _gh_api(statuses, green))
+    assert fx.deploy_skipped("t", "oid") == ["celery-worker", "web"]
+    for runs in ([*green, {"status": "in_progress", "conclusion": None}], [*green, {"status": "completed", "conclusion": "failure"}], []):
+        monkeypatch.setattr(runner, "sh", _gh_api(statuses, runs))  # فحصٌ جارٍ أو أحمر أو لا فحوص: لا حكمَ بتخطٍّ نهائيّ
+        assert fx.deploy_skipped("t", "oid") == []
+    later = [{"state": "success", "description": "Success", "context": "proj - web"}, *statuses]  # الأحدثُ أوّلًا: نشرٌ لاحقٌ ناجح يمحو تخطّيَ خدمته
+    monkeypatch.setattr(runner, "sh", _gh_api(later, green))
+    assert fx.deploy_skipped("t", "oid") == ["celery-worker"]
+    monkeypatch.setattr(runner, "sh", lambda cmd, *a, **k: runner.subprocess.CompletedProcess(cmd, 1, "not json", ""))
+    assert fx.deploy_skipped("t", "oid") == []
 
 
 def test_apt_index_failure_counts_as_infra_not_code():
