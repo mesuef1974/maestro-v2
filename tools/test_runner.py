@@ -2227,6 +2227,54 @@ def test_any_other_hook_failure_does_not_touch_the_baseline(monkeypatch):
     assert ["git", "add", "--", runner.SECRETS_BASELINE] not in calls
 
 
+# ── خطّافاتُ الإيداع: الساقطُ يُسمّى، والمُصلِحُ يُعاد (W-20261201-005، 2026-12-01) ──
+PRE_COMMIT_OUT = (
+    "ruff — فحص الكود....................................................Passed\n"
+    "إصلاح نهاية الملف...................................................Failed\n"
+    "- hook id: end-of-file-fixer\n- exit code: 1\n- files were modified by this hook\n\n"
+    "Fixing templates/wings/coverage.html\n\n"
+    "فحص صحة JSON.......................................(no files to check)Skipped\n"
+    "كشف print/breakpoint/pdb............................................Passed\n"
+    "كشف الأسرار المرفوعة................................................Passed\n"
+)
+
+
+def test_the_report_names_the_failed_hook_not_the_passed_tail():
+    got = runner.hook_failures(PRE_COMMIT_OUT)
+    assert got.startswith("إصلاح نهاية الملف") and "templates/wings/coverage.html" in got
+    assert "Passed" not in got and "كشف الأسرار" not in got
+
+
+def test_without_a_failed_hook_the_report_keeps_the_tail():
+    assert runner.hook_failures("fatal: unable to write index") == "fatal: unable to write index"
+
+
+def test_a_fixing_hook_is_added_again_and_committed(monkeypatch):
+    calls = _commits(monkeypatch, [(1, PRE_COMMIT_OUT), (0, "")])
+    assert runner.Effects(CFG).commit_push(".", "b", ["templates/wings/coverage.html"], "m") == "h1"
+    assert calls.count(["git", "add", "--", "templates/wings/coverage.html"]) == 2
+    assert ["git", "add", "--", runner.SECRETS_BASELINE] not in calls
+
+
+def test_a_real_failure_after_the_fix_is_reported_by_name(monkeypatch):
+    ruff = "ruff — فحص الكود.......Failed\n- hook id: ruff\n- exit code: 1\n\nwings/services.py:3:1: F401 unused\n"
+    _commits(monkeypatch, [(1, PRE_COMMIT_OUT), (1, ruff)])
+    with pytest.raises(runner.RunnerError, match="F401"):
+        runner.Effects(CFG).commit_push(".", "b", ["wings/services.py"], "m")
+
+
+def test_a_failed_commit_keeps_the_diff_for_investigation(env):
+    lp, lock = env
+    _card(lp)
+
+    class NoCommit(Fake):
+        def diff(self, tree): return "الفرق قبل الإيداع"
+        def commit_push(self, tree, branch, files, msg): raise runner.RunnerError("تعذّر الإيداع: ruff")
+
+    runner.run_cycle(CFG, NoCommit(), lp, lock)
+    assert (runner.FAIL_DIFFS / "W-20261104-901.diff").read_text(encoding="utf-8") == "الفرق قبل الإيداع"
+
+
 def test_security_summary_fallen_with_a_cancelled_audit_is_not_sent_to_the_model(env):
     lp, lock = env
     _card(lp)
