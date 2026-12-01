@@ -1250,15 +1250,21 @@ class Effects:
         sh(["git", "add", "--", *files], tree)
         p = sh(["git", "commit", "-m", msg], tree)
         for _ in range(BASELINE_TRIES):
-            if not p.returncode or BASELINE_UPDATED not in p.stdout + p.stderr:
+            out = p.stdout + p.stderr
+            if not p.returncode or (BASELINE_UPDATED not in out and HOOK_MODIFIED not in out):
                 break
             # تحريكُ الأسطر يغيّر أرقامَها في خطّ أساس الأسرار، فيوقف الخطّافُ الإيداع (W-20261105-019). وعمليّاتُه المتوازية
             # تكتب بعضُها فوق بعض، فتسعةُ ملفّاتٍ احتاجت أربعَ محاولات (W-20261106-002).
             # كلُّ إعادةٍ تمرّ على الخطّاف نفسِه: سرٌّ جديدٌ يُسقطها ولا يدخل خطَّ الأساس.
-            sh(["git", "add", "--", SECRETS_BASELINE], tree)
+            if BASELINE_UPDATED in out:
+                sh(["git", "add", "--", SECRETS_BASELINE], tree)
+            # وخطّافٌ مُصلِحٌ (مسافاتٌ زائدة، نهايةُ ملف، تنسيق) يصحّح الملفَّ ثمّ يُسقط الإيداعَ لأنّه غيّره؛ فيُضاف المصحَّحُ
+            # ويُعاد، وما بقي ساقطًا بعدها علّةٌ حقيقيّةٌ يسمّيها التقرير.
+            if HOOK_MODIFIED in out:
+                sh(["git", "add", "--", *files], tree)
             p = sh(["git", "commit", "-m", msg], tree)
         if p.returncode:
-            raise RunnerError(f"تعذّر الإيداع: {(p.stdout + p.stderr)[-200:]}")
+            raise RunnerError(f"تعذّر الإيداع: {hook_failures(p.stdout + p.stderr)}")
         head = sh(["git", "rev-parse", "HEAD"], tree).stdout.strip()
         p = sh(["git", "push", "origin", f"HEAD:refs/heads/{branch}"], tree)
         if p.returncode:
@@ -2574,6 +2580,27 @@ FALLBACK_FONTS = ("DejaVu", "FreeSerif")
 SECRETS_BASELINE = ".secrets.baseline"
 BASELINE_TRIES = 8
 BASELINE_UPDATED = "The baseline file was updated"
+HOOK_MODIFIED = "files were modified by this hook"
+HOOK_STATUS = re.compile(r"^(.+?)\.{3,}(?:\([^)]*\))?(Passed|Failed|Skipped)$")
+HOOK_REPORT_MAX = 600
+
+
+def hook_failures(out: str) -> str:
+    """الخطّافاتُ الساقطة بأسمائها وتفصيلها من مخرج pre-commit، لا ذيلُه.
+
+    W-20261201-005 أُغلقت بتقرير «تعذّر الإيداع» ذيلُه أسطرُ Passed لما بعد الخطّاف الساقط، فلم يُعرف سببُه.
+    وبلا خطّافٍ ساقطٍ معروف (عطلُ git نفسِه) يبقى الذيل."""
+    keep, picked = False, []
+    for raw in out.splitlines():
+        line = raw.strip()
+        m = HOOK_STATUS.match(line)
+        if m:
+            keep = m.group(2) == "Failed"
+            if keep:
+                picked.append(m.group(1).strip())
+        elif keep and line:
+            picked.append(line)
+    return " · ".join(picked)[:HOOK_REPORT_MAX] if picked else out[-200:]
 CI_RERUN_MAX = 1  # إعادةُ عطل البنية؛ بعدها علّةُ CI لا يصلحها النموذج
 # «Unable to locate package»: فهرسُ حزم خادم CI ناقص (apt)، أسقط فحصَ الأمان على main وأوقف نشرَ 004 (2026-11-30)
 NETWORK_SIGN = re.compile(r"Temporary failure resolving|Could not resolve host|Name or service not known|TLS handshake timeout|toomanyrequests|E: Unable to locate package|E: Failed to fetch")
@@ -2866,7 +2893,13 @@ def process(card: dict, cfg: dict, fx: Effects, lpath=None) -> str:
             if card.get("runner_checks"):  # يُحفظ ليبقى في الوصف حين يُعاد كتابته بعد اعتماد المعاينة
                 card["criteria_line"] = criteria_line(card, files)
                 ledger.append_event("update", cid, {"criteria_line": card["criteria_line"]}, lpath)
-            head = fx.commit_push(tree, branch, files, f"{cid}: {card.get('problem', '')[:60]}")
+            try:
+                head = fx.commit_push(tree, branch, files, f"{cid}: {card.get('problem', '')[:60]}")
+            except Transient:
+                raise  # العابرُ يُعاد من شجرةٍ جديدة، وفرقٌ محفوظٌ كان سيُبذر فيها (seed_from_earlier)
+            except RunnerError:
+                save_fail_diff(cid, fx.diff(tree))  # الإيداعُ الساقط لا يُدفع والشجرةُ تُحذف: الفرقُ وحده يبقى للتحقيق (W-20261201-005)
+                raise
             pr = fx.open_pr(tree, branch, f"{cid}: {card.get('problem', '')[:60]}", pr_body(card, head, files))
             for old_pr in (n for c in (cid, *earlier_attempts(card, lpath)) for n in fx.close_old_prs(tree, c, pr)):
                 ledger.append_event("note", cid, {"text": f"[مشغّل] أُغلق الطلب القديم #{old_pr}: حلّ محلّه #{pr}", "by": BY}, lpath)
