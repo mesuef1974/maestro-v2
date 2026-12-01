@@ -2204,8 +2204,16 @@ def decide_preview(cid: str, approve: bool, reason: str = "", lpath=None, via: s
     via = via or f"cli pid={os.getpid()} ppid={os.getppid()}"
     card = ledger.reduce_state(ledger.load_events(lpath)).get(cid)
     head = ((card or {}).get("runner_resume") or {}).get("head", "")
+    # قرارٌ بعد انقضاء البطاقة لا يُسجَّل ولا يَعِد بدمج: اعتمادُ ميزان دمج 1577 ثم وعد اعتمادُ الطرفية بدمجٍ ثانٍ (2026-12-01).
+    # ويسبق فحصَ الرأس لأن `runner_resume` يبقى بعد الدمج حتى يظهر النشر ثم يُمحى، والجوابُ واحدٌ في الحالين.
+    if (card or {}).get("state") in ("merged", "published"):
+        return False, f"{cid}: اندمج طلبها من قبل، فلا قرار معاينة بعد الدمج؛ والتراجع بطلبٍ عكسيّ"
+    if (card or {}).get("state") == "closed":
+        return False, f"{cid}: أُغلقت بطاقتها، فلا معاينة تنتظر قرارًا"
     if not head or card.get("approval") != "معاينة":
         return False, f"{cid}: لا تنتظر معاينة"
+    if approve and card.get("preview_approved"):
+        return True, f"{cid}: سبق اعتمادها على الرأس {head[:8]}، والمشغّل ماضٍ بها إلى الدمج؛ لم يُسجَّل اعتمادٌ ثانٍ"
     if not approve:
         if not reason.strip():
             return False, "الرفض يحتاج سببًا: --reason"
