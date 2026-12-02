@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import subprocess
 import sys
-from datetime import timedelta
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -68,7 +68,8 @@ def test_card_state_change_and_new_message_are_refused(env):
 
 def test_clear_refused_when_record_older_than_last_action(env):
     root, repo = env
-    old = sr._now() - timedelta(days=30)
+    # يُثبَّت قبل آخر فعلٍ في الدفتر المصطنع (2026-11-02T10:05)؛ «الآن ناقص 30 يومًا» تجاوزه في 2026-12-02 فانقلب الاختبار
+    old = datetime.fromisoformat("2026-11-02T10:05:00+03:00") - timedelta(days=1)
     sr.update("0501", {"next_step": "قديم"}, repo, root, now=old)
     issues = sr.clear_issues("0501", repo, root)
     assert any("أقدمُ من آخر فعل" in x for x in issues)
