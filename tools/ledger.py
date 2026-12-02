@@ -499,6 +499,14 @@ def spec_status(item: dict) -> str:
     return f"{tier}: " + ("مكتملة" if not miss else "ناقصة — " + "؛ ".join(miss))
 
 
+def list_line(it: dict) -> str:
+    """سطرُ البطاقة في «ledger list»؛ بطاقاتُ المشغّل بلا نوعٍ ولا بدءٍ أحيانًا، فالغائبُ «—» لا KeyError."""
+    return (f"{it['id']}  {it.get('priority') or '—'}  بدء={(it.get('start') or '—')[:16]}  {it['state']:16} "
+            f"{it.get('type') or '—':16} {(it.get('problem') or '')[:50]}"
+            + (f"  [حاجزها {it['held_by']}]" if it.get("held_by") else "")
+            + f"  [مواصفة {spec_status(it).split(' — ')[0]}]")
+
+
 def brief_lines(it: dict | None, item_id: str = "") -> list[str]:
     """ملخّصُ بطاقةٍ في ≤12 سطراً (--brief، W-20261013-033): قراءةٌ فقط، لا يمسّ الإخراج الافتراضيّ."""
     if not it:
@@ -1792,9 +1800,7 @@ def main() -> None:
             else:
                 for it in sorted(items.values(), key=order_key):
                     if not args.state or it["state"] == args.state:
-                        print(f"{it['id']}  {it.get('priority','—')}  بدء={it.get('start','—')[:16]}  {it['state']:16} {it['type']:16} {it['problem'][:50]}"
-                              + (f"  [حاجزها {it['held_by']}]" if it.get("held_by") else "")
-                              + f"  [مواصفة {spec_status(it).split(' — ')[0]}]")
+                        print(list_line(it))
     except LedgerError as exc:
         sys.exit(f"رُفض: {exc}")
 
