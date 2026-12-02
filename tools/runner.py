@@ -1324,17 +1324,30 @@ class Effects:
             return "pending"
         return "red" if "fail" in out or "cancel" in out else "green"
 
-    def unstick_pending(self, tree: str, pr: int) -> None:
-        """فحصٌ «معلَّق» وتشغيلُه منتهٍ عند GitHub حالةٌ عالقة (نافذة النشر على 1415 ساعةً كاملة، 2026-11-09): يُعاد تشغيلُه
-        فلا ينتظر المشغّلُ للأبد. تشغيلٌ جارٍ فعلًا لا يُمسّ."""
+    def _pending_rows(self, tree: str, pr: int) -> list[dict]:
+        """الفحوصُ المعلَّقة على الطلب باسمها ورابطها؛ ردٌّ فاشلٌ أو فارغٌ من gh قائمةٌ فارغة لا حكم."""
         p = sh(["gh", "pr", "checks", str(pr), "--json", "name,bucket,link"], tree)
         try:
             rows = json.loads(p.stdout or "[]")
         except ValueError:
-            return
-        for run in {m.group(1) for r in rows if r.get("bucket") == "pending" and (m := re.search(r"/runs/(\d+)", r.get("link") or ""))}:
+            return []
+        return [r for r in rows if isinstance(r, dict) and r.get("bucket") == "pending"] if isinstance(rows, list) else []
+
+    def unstick_pending(self, tree: str, pr: int) -> None:
+        """فحصٌ «معلَّق» وتشغيلُه منتهٍ عند GitHub حالةٌ عالقة (نافذة النشر على 1415 ساعةً كاملة، 2026-11-09): يُعاد تشغيلُه
+        فلا ينتظر المشغّلُ للأبد. تشغيلٌ جارٍ فعلًا لا يُمسّ.
+
+        الرقمُ من رابط تشغيلٍ في Actions (`/actions/runs/<n>`) وحده. رابطُ فحص تطبيقٍ (`/runs/<n>` بلا actions، كـ CodeQL)
+        رقمُه رقمُ فحصٍ لا تشغيل، فكان يُمرَّر إلى `gh run view` فيفشل بصمت (#1588 و#1589، 2026-12-02). وتشغيلُ CodeQL
+        المنتِجُ له لا يُعاد بالواجهة («cannot be retried»)، فلا يُمسّ هنا ويُبلَّغ المالكُ به (`tell_stuck_check`)."""
+        rows = self._pending_rows(tree, pr)
+        for run in {m.group(1) for r in rows if (m := re.search(r"/actions/runs/(\d+)", r.get("link") or ""))}:
             if sh(["gh", "run", "view", run, "--json", "status", "--jq", ".status"], tree).stdout.strip() == "completed":
                 sh(["gh", "run", "rerun", run], tree)
+
+    def pending_app_checks(self, tree: str, pr: int) -> list[str]:
+        """أسماءُ الفحوص المعلَّقة التي ليست تشغيلًا في Actions (فحوصُ تطبيقاتٍ كـ CodeQL): لا يعيدها المشغّل."""
+        return sorted({r.get("name") or "؟" for r in self._pending_rows(tree, pr) if "/actions/runs/" not in (r.get("link") or "")})
 
     def branch_diff(self, tree: str) -> str:
         return sh(["git", "diff", f"{self.cfg['base']}...HEAD"], tree).stdout
@@ -1806,6 +1819,28 @@ def refer(card_id: str, reason: str, queue: Path | None = None) -> None:
         f.write(line)
 
 
+STUCK_APP_CHECK_S = 45 * 60  # فحصُ تطبيقٍ معلَّقٌ أطولَ من هذا (CI كاملًا نحو 15 دقيقة) يُبلَّغ به المالكُ مرّةً لكلّ رأس
+
+
+def tell_stuck_check(card: dict, fx: Effects, lpath, tree: str, pr: int, head: str, now=None) -> None:
+    """انتظارُ CI بلا حدٍّ صامتٌ: #1588 و#1589 بقيا أخضرين إلا CodeQL معلّقًا عند GitHub ساعتين ونصفًا (عطلُ Actions،
+    2026-12-02) ولا سطرَ في طابور المالك. فحصُ التطبيق لا يُعاد آليًّا، فيُقال للمالك مرّةً لكلّ رأسٍ ما المعلَّق ومنذ متى؛
+    والطلبُ يبقى ينتظر ويمضي وحده حين يكتمل الفحص."""
+    waiting = card.get("waiting") or {}
+    if waiting.get("stage") != "waiting_ci" or card.get("stuck_check_told") == head:
+        return
+    waited = (now or time.time)() - float(waiting.get("since") or 0)
+    if not waiting.get("since") or waited < STUCK_APP_CHECK_S:
+        return
+    names = fx.pending_app_checks(tree, pr)
+    if not names:
+        return
+    refer(card["id"], f"الطلب {pr} ينتظر منذ {int(waited // 60)} دقيقة فحصًا معلّقًا عند GitHub: {'، '.join(names)[:120]}. "
+                      "هذا فحصُ تطبيقٍ لا تشغيلٌ في Actions فلا يعيده المشغّل؛ يمضي الطلب وحده حين يكتمل، "
+                      "وإن طال فانظر githubstatus.com")
+    ledger.append_event("update", card["id"], {"stuck_check_told": head}, lpath)
+
+
 def record_run(card_id: str, label: str, res: Result, path=None) -> None:
     """التوكنزُ حقلٌ بجانب النصّ للاطّلاع، فلا يتغيّر نصُّ الملاحظة الذي يقرؤه ميزان."""
     usage = {k: v for k, v in (res.raw.get("usage") or {}).items() if isinstance(v, int)}
@@ -1844,6 +1879,7 @@ def finish(card: dict, cfg: dict, fx: Effects, lpath, tree: str, branch: str, he
     """ما بعد فتح الطلب: انتظار CI (معلَّقة = تبقى للدورة التالية)، البوّابة، الرأس، النافذة، الدمج، النشر، الصحّة، الإغلاق."""
     st = fx.checks_state(tree, pr)
     if st == "pending":
+        tell_stuck_check(card, fx, lpath, tree, pr, head)
         return "waiting_ci"
     preview = card.get("approval") == "معاينة"
     failed = [f for f in fx.failed_names(tree, pr) if ADVISORY_MARK not in f] if st != "green" else []  # الاستشاريّ يُقرأ ولا يمنع، والبوّابة تتجاهله منذ W-016
