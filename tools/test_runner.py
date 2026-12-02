@@ -2203,6 +2203,8 @@ def _commits(monkeypatch, outs):
         if cmd[:2] == ["git", "commit"]:
             rc, out = outs.pop(0)
             return runner.subprocess.CompletedProcess(cmd, rc, out, "")
+        if cmd[:2] == ["git", "status"]:  # بعد الإيداع: لا شيءَ من ملفّاته باقٍ خارجه
+            return runner.subprocess.CompletedProcess(cmd, 0, "", "")
         return runner.subprocess.CompletedProcess(cmd, 0, "h1", "")
     monkeypatch.setattr(runner, "sh", sh)
     return calls
@@ -2261,6 +2263,63 @@ def test_a_real_failure_after_the_fix_is_reported_by_name(monkeypatch):
     _commits(monkeypatch, [(1, PRE_COMMIT_OUT), (1, ruff)])
     with pytest.raises(runner.RunnerError, match="F401"):
         runner.Effects(CFG).commit_push(".", "b", ["wings/services.py"], "m")
+
+
+# ── حذفٌ بـ`git rm` لا يُسقط بقيّةَ الإيداع (W-20261202-004، 2026-12-02) ──
+def test_a_staged_deletion_does_not_drop_the_rest_of_the_commit(tmp_path):
+    """النموذجُ حذف أمرًا بـ`git rm` فغاب مسارُه عن القرص والفهرس معًا، فأسقط `git add` الملفّاتِ الأربعةَ كلَّها
+    بـ«pathspec did not match» ورمزُه لا يُفحص، وأودع `git commit` الحذفَ وحده: طلبٌ بلا هجرةٍ ولا نموذجٍ ولا اختبارات."""
+    origin, repo = tmp_path / "origin.git", tmp_path / "repo"
+    runner.subprocess.run(["git", "init", "-q", "--bare", str(origin)], check=True)
+    repo.mkdir()
+
+    def git(*a):
+        return runner.subprocess.run(["git", *a], cwd=repo, check=True, capture_output=True, text=True)
+    git("init", "-q")
+    git("config", "user.email", "t@t")
+    git("config", "user.name", "t")
+    git("remote", "add", "origin", str(origin))
+    for name in ("old.py", "model.py"):
+        (repo / name).write_text("x = 1\n", encoding="utf-8", newline="\n")
+    git("add", "old.py", "model.py")
+    git("commit", "-q", "-m", "base")
+    git("rm", "-q", "old.py")
+    (repo / "model.py").write_text("x = 2\n", encoding="utf-8", newline="\n")
+    (repo / "0091_new.py").write_text("y = 1\n", encoding="utf-8", newline="\n")
+    fx = runner.Effects(dict(runner.DEFAULT_CONFIG))
+    files = fx.changed(str(repo))
+    assert "old.py" in files and len(files) == 3
+
+    head = fx.commit_push(str(repo), "b", files, "m")
+
+    assert set(git("show", "--name-only", "--format=", head).stdout.split()) == {"old.py", "model.py", "0091_new.py"}
+    assert git("status", "--porcelain").stdout == ""
+
+
+def test_a_failed_add_stops_before_the_commit(monkeypatch):
+    calls = []
+
+    def sh(cmd, *a, **k):
+        calls.append(cmd)
+        rc = 128 if cmd[:2] == ["git", "add"] else 0
+        return runner.subprocess.CompletedProcess(cmd, rc, "", "fatal: pathspec 'x' did not match any files" if rc else "")
+    monkeypatch.setattr(runner, "sh", sh)
+    with pytest.raises(runner.RunnerError, match="did not match"):
+        runner.Effects(CFG).commit_push(".", "b", ["x"], "m")
+    assert not any(c[:2] == ["git", "commit"] for c in calls)
+
+
+def test_a_commit_that_leaves_its_files_out_is_not_pushed(monkeypatch):
+    calls = []
+
+    def sh(cmd, *a, **k):
+        calls.append(cmd)
+        out = " M core/models/user.py\n" if cmd[:2] == ["git", "status"] else "h1"
+        return runner.subprocess.CompletedProcess(cmd, 0, out, "")
+    monkeypatch.setattr(runner, "sh", sh)
+    with pytest.raises(runner.RunnerError, match="إيداعٌ ناقص.*core/models/user.py"):
+        runner.Effects(CFG).commit_push(".", "b", ["core/models/user.py"], "m")
+    assert not any(c[:2] == ["git", "push"] for c in calls)
 
 
 def test_a_failed_commit_keeps_the_diff_for_investigation(env):

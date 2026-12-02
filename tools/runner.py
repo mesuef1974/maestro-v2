@@ -1246,8 +1246,24 @@ class Effects:
     def diff(self, tree: str) -> str:
         return sh(["git", "diff", "HEAD"], tree).stdout
 
+    @staticmethod
+    def addable(tree: str, files: list[str]) -> list[str]:
+        """ما حذفه النموذجُ بـ`git rm` غاب عن القرص والفهرس معًا، وحذفُه مُدرَجٌ أصلًا: يبقى مسارُه خارج `git add`
+        لأنّ pathspec لا يطابق شيئًا فيُسقط الأمرَ كلَّه، فأودع الإيداعُ الحذفَ وحده بلا الملفّات الثلاثة (W-20261202-004)."""
+        return [f for f in files if (p := Path(tree, f)).exists() or p.is_symlink()
+                or sh(["git", "ls-files", "--error-unmatch", "--", f], tree).returncode == 0]
+
+    @staticmethod
+    def add(tree: str, files: list[str]) -> None:
+        if not files:
+            return
+        p = sh(["git", "add", "--", *files], tree)
+        if p.returncode:  # كان يُتجاهَل، فيودِع `git commit` ما سبق إدراجُه وحده ويمضي الطلبُ ناقصًا
+            raise RunnerError(f"تعذّر الإدراج قبل الإيداع: {(p.stdout + p.stderr).strip()[-300:]}")
+
     def commit_push(self, tree: str, branch: str, files: list[str], msg: str) -> str:
-        sh(["git", "add", "--", *files], tree)
+        files = self.addable(tree, files)
+        self.add(tree, files)
         p = sh(["git", "commit", "-m", msg], tree)
         for _ in range(BASELINE_TRIES):
             out = p.stdout + p.stderr
@@ -1261,10 +1277,15 @@ class Effects:
             # وخطّافٌ مُصلِحٌ (مسافاتٌ زائدة، نهايةُ ملف، تنسيق) يصحّح الملفَّ ثمّ يُسقط الإيداعَ لأنّه غيّره؛ فيُضاف المصحَّحُ
             # ويُعاد، وما بقي ساقطًا بعدها علّةٌ حقيقيّةٌ يسمّيها التقرير.
             if HOOK_MODIFIED in out:
-                sh(["git", "add", "--", *files], tree)
+                self.add(tree, files)
             p = sh(["git", "commit", "-m", msg], tree)
         if p.returncode:
             raise RunnerError(f"تعذّر الإيداع: {hook_failures(p.stdout + p.stderr)}")
+        # الفحصُ المحلّيّ والمراجعةُ رأيا الشجرة لا الإيداع: ملفٌّ منها باقٍ خارجه يعني طلبًا يُدفع بغير ما فُحص
+        out = sh(["git", "status", "--porcelain", "--untracked-files=all", "--", *files], tree).stdout if files else ""
+        left = [ln[3:].strip().strip('"') for ln in out.splitlines() if ln.strip()]  # لا strip قبل التقسيم: يأكل عمودَ الحالة الأوّل
+        if left:
+            raise RunnerError(f"إيداعٌ ناقص، بقي خارجه: {'، '.join(left[:5])}")
         head = sh(["git", "rev-parse", "HEAD"], tree).stdout.strip()
         p = sh(["git", "push", "origin", f"HEAD:refs/heads/{branch}"], tree)
         if p.returncode:
