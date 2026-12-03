@@ -55,6 +55,7 @@ class Fake(runner.Effects):
     def set_pr_body(self, tree, pr, body): self.pr_bodies = getattr(self, 'pr_bodies', []) + [body]
     def close_old_prs(self, tree, cid, new): return self.old_prs
     def checks_state(self, tree, pr): return self.ci
+    def pending_app_checks(self, tree, pr): return list(getattr(self, "app_pending", []))
 
     def passed_names(self, tree, pr): return list(self.passed)
     def failed_checks(self, tree, pr): return "Ruff"
@@ -3877,3 +3878,104 @@ def test_regenerate_builds_icons_in_the_container_only_when_the_request_declares
 
 def test_the_agent_gets_no_manage_command():
     assert not [a for a in runner.DEFAULT_CONFIG["allowed_tools"] if "manage.py" in a]
+
+
+# فحصُ تطبيقٍ معلَّق (CodeQL) لا يُعامَل كتشغيلٍ في Actions، ويُبلَّغ به المالكُ مرّةً لكلّ رأس (#1588 و#1589، 2026-12-02)
+_ACTIONS_LINK = "https://github.com/o/r/actions/runs/42/job/7"
+_APP_LINK = "https://github.com/o/r/runs/143616963819"
+
+
+def _gh(rows, run_status="completed", calls=None):
+    """sh مزيّفٌ يفرّق بين الأوامر: قائمةُ الفحوص، وحالةُ التشغيل، وإعادتُه (تُسجَّل في calls)."""
+    calls = [] if calls is None else calls
+
+    def fake(cmd, *a, **k):
+        calls.append(cmd)
+        if cmd[:3] == ["gh", "pr", "checks"]:
+            out = rows if isinstance(rows, str) else runner.json.dumps(rows)
+        elif cmd[:3] == ["gh", "run", "view"]:
+            out = run_status
+        else:
+            out = ""
+        return runner.subprocess.CompletedProcess(cmd, 0, out, "")
+    return fake, calls
+
+
+def test_unstick_reruns_a_finished_actions_run(monkeypatch):
+    fake, calls = _gh([{"name": "e2e", "bucket": "pending", "link": _ACTIONS_LINK}])
+    monkeypatch.setattr(runner, "sh", fake)
+    runner.Effects(CFG).unstick_pending(".", 1)
+    assert ["gh", "run", "rerun", "42"] in calls
+
+
+def test_unstick_never_passes_a_check_run_id_to_gh_run(monkeypatch):
+    fake, calls = _gh([{"name": "CodeQL", "bucket": "pending", "link": _APP_LINK}])
+    monkeypatch.setattr(runner, "sh", fake)
+    runner.Effects(CFG).unstick_pending(".", 1)
+    assert not [c for c in calls if c[:2] == ["gh", "run"]]
+
+
+def test_unstick_leaves_a_running_actions_run(monkeypatch):
+    fake, calls = _gh([{"name": "e2e", "bucket": "pending", "link": _ACTIONS_LINK}], run_status="in_progress")
+    monkeypatch.setattr(runner, "sh", fake)
+    runner.Effects(CFG).unstick_pending(".", 1)
+    assert ["gh", "run", "rerun", "42"] not in calls
+
+
+@pytest.mark.parametrize("rows", ["", "not json", "{}", [{"name": "x", "bucket": "pass", "link": _APP_LINK}]])
+def test_pending_app_checks_is_empty_on_failed_or_green_reply(monkeypatch, rows):
+    fake, calls = _gh(rows)
+    monkeypatch.setattr(runner, "sh", fake)
+    fx = runner.Effects(CFG)
+    assert fx.pending_app_checks(".", 1) == []
+    fx.unstick_pending(".", 1)
+    assert not [c for c in calls if c[:2] == ["gh", "run"]]
+
+
+def test_pending_app_checks_names_only_non_actions_checks(monkeypatch):
+    fake, _ = _gh([{"name": "CodeQL", "bucket": "pending", "link": _APP_LINK},
+                   {"name": "e2e", "bucket": "pending", "link": _ACTIONS_LINK},
+                   {"name": "Ruff", "bucket": "pass", "link": _APP_LINK}])
+    monkeypatch.setattr(runner, "sh", fake)
+    assert runner.Effects(CFG).pending_app_checks(".", 1) == ["CodeQL"]
+
+
+def _waiting_card(env, since, told=None):
+    lp, _ = env
+    _card(lp)
+    ledger.append_event("update", "W-20261104-901", {"waiting": {"stage": "waiting_ci", "text": "x", "since": since}}, lp)
+    if told:
+        ledger.append_event("update", "W-20261104-901", {"stuck_check_told": told}, lp)
+    return lp, _state(lp)
+
+
+def _queue_text():
+    q = runner.OWNER_QUEUE
+    return q.read_text(encoding="utf-8") if q.exists() else ""
+
+
+def test_a_long_stuck_app_check_is_told_once_per_head(env):
+    lp, card = _waiting_card(env, since=1000)
+    fx = Fake()
+    fx.app_pending = ["CodeQL"]
+    def now():
+        return 1000 + runner.STUCK_APP_CHECK_S + 60
+    runner.tell_stuck_check(card, fx, lp, "/t", 1589, "h1", now=now)
+    assert _queue_text().count("CodeQL") == 1 and "1589" in _queue_text()
+    card = _state(lp)
+    assert card["stuck_check_told"] == "h1"
+    runner.tell_stuck_check(card, fx, lp, "/t", 1589, "h1", now=now)
+    assert _queue_text().count("CodeQL") == 1
+    runner.tell_stuck_check(card, fx, lp, "/t", 1589, "h2", now=now)  # رأسٌ جديد: يُقال مرّةً أخرى
+    assert _queue_text().count("CodeQL") == 2
+
+
+def test_a_short_wait_or_no_app_check_tells_nothing(env):
+    lp, card = _waiting_card(env, since=1000)
+    fx = Fake()
+    fx.app_pending = ["CodeQL"]
+    runner.tell_stuck_check(card, fx, lp, "/t", 1, "h1", now=lambda: 1000 + runner.STUCK_APP_CHECK_S - 60)
+    fx.app_pending = []
+    runner.tell_stuck_check(card, fx, lp, "/t", 1, "h1", now=lambda: 1000 + runner.STUCK_APP_CHECK_S + 60)
+    assert _queue_text() == ""
+    assert "stuck_check_told" not in _state(lp)
