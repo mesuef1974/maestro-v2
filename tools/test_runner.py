@@ -2979,13 +2979,24 @@ def test_reopen_drops_the_stale_merge_wait_clock(env):
     assert _state(lp)["runner_resume"] == {"pr": 9, "branch": "claude/x", "head": "abc", "tree": "/t", "good": "g"}
 
 
-def test_reopen_refuses_a_merged_or_unrecorded_pr(env):
+def test_reopen_refuses_an_unrecorded_pr_and_adopts_a_merged_one(env):
+    """طلبٌ دُمج بعد إغلاق بطاقته (W-20261204-002، #1595): تُسجَّل مدموجةً بـcommit الدمج ثمّ منشورةً حين يحمله الإنتاج."""
     lp, _ = env
     _card(lp, "W-20261104-901", state="closed")
     assert not runner.reopen_card("W-20261104-901", Fake(), lp)[0]  # لا طلبَ مسجَّلاً
     ledger.append_event("update", "W-20261104-901", {"runner_resume": {"pr": 9, "branch": "b", "tree": "/t"}}, lp)
-    ledger.append_event("update", "W-20261104-901", {"runner_resume": None}, lp)
-    assert not runner.reopen_card("W-20261104-901", Fake(), lp)[0]  # MERGED
+    ledger.append_event("update", "W-20261104-901", {"runner_resume": None, "runner_hold": True}, lp)
+    fx, restored = Fake(), []
+    fx.restore_tree = lambda branch, tree: restored.append(branch)
+    ok, text = runner.reopen_card("W-20261104-901", fx, lp)  # Fake: MERGED وcommit الدمج oid1
+    card = _state(lp)
+    assert ok and "مدموج" in text and restored == []  # لا شجرةَ ولا فحوص
+    assert card["state"] == "merged" and not card.get("runner_hold") and not card.get("runner_resume")
+    merge = [e for e in ledger.load_events(lp) if e["kind"] == "state" and e["data"].get("merge_commit")]
+    assert merge[-1]["data"]["merge_commit"] == "oid1"
+    fx.contains = lambda tree, oid, prod: oid == "oid1"
+    assert runner.settle_late_deploys(fx, lp) == ["W-20261104-901"] and _state(lp)["state"] == "published"
+    assert not runner.reopen_card("W-20261104-901", fx, lp)[0]  # لم تعد مغلقة
 
 
 def test_decision_events_record_who_decided(env):

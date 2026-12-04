@@ -3119,7 +3119,8 @@ def last_resume(cid: str, lpath=None) -> dict:
 
 
 def reopen_card(cid: str, fx: Effects | None = None, lpath=None) -> tuple[bool, str]:
-    """استئنافُ بطاقةٍ أُغلقت وطلبُها ما زال مفتوحاً على فرعه: تعود إلى الفحوص والمعاينة بلا بناءٍ جديد (013، 2026-11-09)."""
+    """استئنافُ بطاقةٍ أُغلقت وطلبُها ما زال مفتوحاً على فرعه: تعود إلى الفحوص والمعاينة بلا بناءٍ جديد (013، 2026-11-09).
+    وطلبُها المدموجُ بعد إغلاقها يُتبنّى: «مدموجة» ثمّ «منشورة» بلا بناءٍ ولا فحوص."""
     card = ledger.reduce_state(ledger.load_events(lpath)).get(cid)
     if not card or card.get("state") != "closed":
         return False, f"{cid}: ليست مغلقة"
@@ -3127,7 +3128,14 @@ def reopen_card(cid: str, fx: Effects | None = None, lpath=None) -> tuple[bool, 
     if not r.get("pr") or not r.get("branch"):
         return False, f"{cid}: لا طلبَ مفتوحاً مسجَّلاً لها فلا تُستأنف (استعمل الإعادة)"
     fx = fx or Effects(load_config())
-    state, _ = fx.pr_state(fx.cfg["repo"], r["pr"])
+    state, oid = fx.pr_state(fx.cfg["repo"], r["pr"])
+    if state == "MERGED" and oid:
+        # دُمج الطلبُ بعد أن أغلقها المشغّل (W-20261204-002: أُغلقت 07:37 بمعيار النطاق ودمج المالكُ #1595 في 07:57):
+        # عملُها في main، فتُسجَّل «مدموجة» بـcommit الدمج وتُسوّيها settle_late_deploys «منشورة» حين يحمله الإنتاج.
+        ledger.append_event("note", cid, {"text": f"[مالك] استئناف: الطلب {r['pr']} مدموجٌ في main خارج المشغّل، فتُسجَّل مدموجةً وتتابع الأتمتةُ نشرَها", "by": "owner"}, lpath)
+        ledger.append_event("update", cid, {"runner_hold": False, "runner_resume": None, "waiting": None}, lpath)
+        ledger.append_event("state", cid, {"state": "merged", "by": BY, "merge_commit": oid}, lpath)
+        return True, f"{cid}: الطلب {r['pr']} مدموج، فسُجّلت مدموجة وتتابع الأتمتة نشرها"
     if state == "CLOSED":  # أغلقه المشغّلُ نفسُه عند الرفض أو الفشل ولم يُدمج: يُعاد فتحُه ما دام الفرعُ باقياً (005، 2026-11-10)
         fx.reopen_pr(r["pr"])
         state, _ = fx.pr_state(fx.cfg["repo"], r["pr"])
