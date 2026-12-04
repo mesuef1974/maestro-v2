@@ -260,6 +260,7 @@ def _check_scope_only(card: dict, files: list[str]) -> str:
     declared = set(card.get("scope_files") or [])
     if declared:
         declared.add(MENU_FILE)  # رابط الصفحة الجديدة شرطٌ عامّ، فلا يُسقطه النطاق المعلن
+        declared |= set(card.get("scope_renamed") or [])  # اسمٌ جديد لملفٍّ جديدٍ أعلنته البطاقة (own_renames)
     if not declared:
         return ""  # لا نطاقَ معلناً: لا شيء يُقارَن
     areas = {scope_area(f) for f in declared} - {""}
@@ -417,6 +418,19 @@ def asset_gap(card: dict, sizes: dict[str, tuple[int, int]]) -> list[str]:
 def criteria_failures(card: dict, files: list[str]) -> list[str]:
     """رسائلُ المعايير الآليّة التي لم تتحقّق في الفرق؛ تُعاد إلى النموذج كسجلّ فشل فيصلحها في المحاولة التالية."""
     return [m for c in card.get("runner_checks") or [] if c in CRITERIA_CHECKS for m in [CRITERIA_CHECKS[c](card, files)] if m]
+
+
+def note_renames(card: dict, fx, tree: str, lpath=None) -> None:
+    """قبل فحص المعايير: الاسمُ الجديد لملفٍّ جديدٍ أعلنته البطاقة يدخل نطاقَها، ويُكتب في الدفتر مرّةً لكلّ تغيّر ليراه المالك."""
+    pairs = fx.own_renames(tree, card)
+    names = sorted(b for _, b in pairs)
+    if names == sorted(card.get("scope_renamed") or []):
+        return
+    card["scope_renamed"] = names
+    ledger.append_event("update", card["id"], {"scope_renamed": names}, lpath)
+    if pairs:
+        moved = "، ".join(f"{a} ← {b}" for a, b in pairs)
+        ledger.append_event("note", card["id"], {"text": f"[مشغّل] سُمّي ملفٌّ جديدٌ أعلنته البطاقة باسمٍ آخر في مجلّده فدخل النطاق: {moved}", "by": BY}, lpath)
 
 
 # ───────────────────────── المرفقات (المرحلة 1) ─────────────────────────
@@ -1359,6 +1373,32 @@ class Effects:
         """ملفّاتُ الفرع المودَعة منذ الأساس: ما تحكم عليه المعاييرُ بعد الإيداع الأوّل (لا شجرةُ العمل وحدها)."""
         p = sh(["git", "diff", "--name-only", f"{self.cfg['base']}...HEAD"], tree)
         return [ln.strip() for ln in p.stdout.splitlines() if ln.strip()]
+
+    def own_renames(self, tree: str, card: dict) -> list[tuple[str, str]]:
+        """ملفٌّ جديدٌ أعلنته البطاقة فسمّاه النموذجُ باسمٍ آخر في مجلّده: (المعلَن، البديل)، واحدٌ لواحد.
+
+        W-20261204-005 (#1598) أعلنت static/js/ministry-followup.js، واختبارُ شعار الوزارة يمنع «ministry» في أسماء static؛
+        فسمّاه إصلاحُ CI followup-form.js تسميةً صحيحة، وأغلقها معيارُ النطاق (2026-12-04). والمعلَنُ غائبٌ عن الأساس وعن الشجرة،
+        والبديلُ غائبٌ عن الأساس وموجودٌ في الشجرة، في المجلّد نفسه وبالامتداد نفسه: فلا يدخل به ملفٌّ قائمٌ في المنصّة."""
+        declared = card.get("scope_files") or []
+        if not declared:
+            return []
+
+        def on_base(path: str) -> bool:
+            return sh(["git", "cat-file", "-e", f"{self.cfg['base']}:{path}"], tree).returncode == 0
+
+        gone = [d for d in declared if not (Path(tree) / d).exists() and not on_base(d)]
+        if not gone:
+            return []
+        fresh = [f for f in dict.fromkeys([*self.branch_files(tree), *self.changed(tree)])
+                 if f not in declared and (Path(tree) / f).is_file() and not on_base(f)]
+        pairs: list[tuple[str, str]] = []
+        for d in gone:
+            twins = [f for f in fresh if f not in {b for _, b in pairs}
+                     and Path(f).parent == Path(d).parent and Path(f).suffix == Path(d).suffix]
+            if len(twins) == 1:  # بديلان فأكثر: لا يُعرف أيّهما الاسمُ الجديد، فيبقى الحكمُ لمعيار النطاق
+                pairs.append((d, twins[0]))
+        return pairs
 
     def ci_log(self, tree: str, pr: int) -> str:
         """سطورُ الفشل من سجلّات CI: ما يحتاجه النموذجُ ليصلح، بلا ضجيج التثبيت."""
@@ -2494,6 +2534,7 @@ def repair_ci(card: dict, cfg: dict, fx: Effects, lpath, tree: str, branch: str,
     # المعاييرُ الآليّة على الفرع كلّه بعد الإصلاح (2026-11-20، #1473): قبلها كانت جولةُ إصلاح CI تودِع ما يكتبه النموذج
     # بلا فحص النطاق ولا الهجرات، ووصفُ الطلب يعرض حكمَ البناء الأوّل؛ فما يُدفع بعدها يحقّق المعاييرَ نفسَها فيبقى السطرُ صادقًا.
     whole = sorted(set(fx.branch_files(tree)) | set(files))
+    note_renames(card, fx, tree, lpath)
     miss = criteria_failures(card, whole)
     if miss:
         save_fail_diff(cid, fx.branch_diff(tree))
@@ -2944,6 +2985,7 @@ def process(card: dict, cfg: dict, fx: Effects, lpath=None) -> str:
                         answer = str(res.raw.get("result") or res.out)
                         if contract_wanted(card) and parse_contract(answer) is not None:
                             card["completion_contract"] = answer[answer.rfind(CONTRACT_HEAD):][:2000]  # للمراجع فقط؛ لا يُكتب في الدفتر
+                        note_renames(card, fx, tree, lpath)
                         miss = (criteria_failures(card, fx.changed(tree)) + fx.menu_gap(tree, card) + fx.legal_gap(tree, card)
                                 + fx.asset_gap(tree, card) + contract_gaps(card, answer, tree))
                         if miss:  # الفحوص خضراء لكن معياراً آليّاً من الطلب لم يتحقّق: يُعاد إلى النموذج كإصلاح
