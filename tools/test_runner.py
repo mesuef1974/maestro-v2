@@ -141,6 +141,9 @@ class Fake(runner.Effects):
         self.rolled_to = sha
         return self.can_rollback
     def remove_tree(self, tree): self.removed = True
+    def drop_merged_branch(self, branch, head):
+        self.dropped = (branch, head)
+        return True
     def review_diff(self, tree): return "الفرق الكامل"
     def branch_diff(self, tree): return "فرق الفرع"
     def branch_files(self, tree): return list(getattr(self, "branch", []))
@@ -3979,3 +3982,56 @@ def test_a_short_wait_or_no_app_check_tells_nothing(env):
     runner.tell_stuck_check(card, fx, lp, "/t", 1, "h1", now=lambda: 1000 + runner.STUCK_APP_CHECK_S + 60)
     assert _queue_text() == ""
     assert "stuck_check_told" not in _state(lp)
+
+
+# ───────── REP-08: فرعُ المشغّل المحلّيّ يُحذف بعد دمج طلبه ─────────
+def test_publishing_drops_the_runner_branch_after_removing_its_tree(env):
+    lp, _ = env
+    card = _owner_merge_card(lp)
+    card["owner_action"] = {"kind": "merge", "pr": 7, "head": "h1", "since": 1, "told": 1, "reason": MIG}
+    fx = _OwnerMerge(gate=False)
+    assert runner.resume(card, CFG, fx, lp) == "published"
+    assert fx.removed and fx.dropped == ("b", "h1")
+
+
+def test_a_pr_closed_without_merge_keeps_the_runner_branch(env):
+    lp, _ = env
+    card = _owner_merge_card(lp)
+    card["owner_action"] = {"kind": "merge", "pr": 7, "head": "h1", "since": 1, "told": 1, "reason": MIG}
+    fx = _OwnerMerge(gate=False)
+    fx.merge_state = "CLOSED"
+    assert runner.resume(card, CFG, fx, lp) == "referred"
+    assert fx.removed and not hasattr(fx, "dropped")
+
+
+def _branch_repo(tmp_path):
+    import os
+    import subprocess
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    env = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@x", "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@x"}
+    run = lambda *a: subprocess.run(["git", "-C", str(repo), *a], check=True, capture_output=True, text=True, env=env)
+    subprocess.run(["git", "init", "-q", "-b", "main", str(repo)], check=True)
+    (repo / "a.txt").write_text("1", encoding="utf-8")
+    run("add", "a.txt")
+    run("commit", "-q", "-m", "x")
+    return repo, run
+
+
+def test_drop_merged_branch_deletes_only_a_runner_branch_at_the_merged_head(tmp_path):
+    repo, run = _branch_repo(tmp_path)
+    head = run("rev-parse", "HEAD").stdout.strip()
+    for name in ("claude/runner-w-1", "claude/runner-w-2", "feat/x"):
+        run("branch", name)
+    run("checkout", "-q", "claude/runner-w-2")
+    (repo / "a.txt").write_text("2", encoding="utf-8")
+    run("commit", "-q", "-am", "local")  # إيداعٌ محلّيٌّ بعد الرأس المدموج
+    run("checkout", "-q", "main")
+    fx = runner.Effects({**CFG, "repo": str(repo)})
+    assert fx.drop_merged_branch("claude/runner-w-1", head) is True
+    assert fx.drop_merged_branch("claude/runner-w-2", head) is False  # طرفُه تقدّم: لا يُمسّ
+    assert fx.drop_merged_branch("feat/x", head) is False  # ليس من صنع المشغّل
+    assert fx.drop_merged_branch("claude/runner-w-9", head) is False  # غيرُ موجود
+    left = run("branch", "--format=%(refname:short)").stdout.split()
+    assert "claude/runner-w-1" not in left and {"claude/runner-w-2", "feat/x"} <= set(left)
