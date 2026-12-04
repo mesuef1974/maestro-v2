@@ -602,6 +602,7 @@ def test_apt_slow_mirror_timeout_twice_counts_as_infra_not_code():
     step = "pytest shard 2/8	تثبيت مكتبات النظام (Cairo + WeasyPrint)	2026-12-04T04:17:00Z "
     fired = step + "##[warning]apt بطيء أو فشل — إعادة المحاولة"
     assert runner.NETWORK_SIGN.search(fired) and not runner.CODE_FAIL_SIGN.search(fired)
+    assert runner.NETWORK_SIGN.search(step + "##[notice]apt بطيء أو فشل — إعادة المحاولة")  # وظيفة mypy تطبعه notice
     script_only = step + '[36;1m  echo "::warning::apt بطيء أو فشل — إعادة المحاولة"[0m'
     assert not runner.NETWORK_SIGN.search(script_only)  # نصُّ السكربت في رأس الخطوة ليس دليلًا على سقوط المحاولة
 
