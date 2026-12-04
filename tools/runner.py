@@ -1803,6 +1803,18 @@ class Effects:
             return  # لا يُزال إلا ما أنشأه المشغّل تحت مجلّد أشجاره (الشجرة الرئيسة لا تُمسّ أبداً)
         sh(["git", "worktree", "remove", "--force", tree], self.cfg["repo"])
 
+    def drop_merged_branch(self, branch: str, head: str) -> bool:
+        """فرعُ المشغّل المحلّيّ بعد دمج طلبه يُحذف، فلا تتكاثر الفروع المحلّيّة (REP-08: 391 فرعًا في 2026-12-04).
+
+        الدمجُ بالسحق لا يجعل الفرعَ سلفًا لـ main، فيرفضه `branch -d`؛ والدليلُ هنا أنّ طرفَه هو الرأسُ الذي دُمج طلبُه
+        بعينه. فرعٌ ليس من صنع المشغّل، أو طرفُه غيرُ ذلك الرأس (إيداعٌ محلّيٌّ بعده أو اسمٌ أُعيد استعماله)، لا يُمسّ."""
+        if not branch.startswith("claude/runner-") or not head:
+            return False
+        tip = sh(["git", "rev-parse", "-q", "--verify", f"refs/heads/{branch}"], self.cfg["repo"]).stdout.strip()
+        if tip != head:
+            return False
+        return sh(["git", "branch", "-D", branch], self.cfg["repo"]).returncode == 0
+
 
 # ───────────────────────── الإحالة والتسجيل ─────────────────────────
 def note_timing(name: str, total: float, log: str, path: Path | None = None) -> None:
@@ -2859,7 +2871,7 @@ def process(card: dict, cfg: dict, fx: Effects, lpath=None) -> str:
     ledger.append_event("state", cid, {"state": "in_progress", "by": BY, "held_by": BY}, lpath)
     spent = 0.0
     for round_no in (1, 2):  # الجولة الثانية للعابر فقط
-        tree, keep = "", False
+        tree, keep, outcome = "", False, ""
         try:
             tree, branch = fx.prepare_tree(cid, round_no)
             att = fx.stage_attachments(card)
@@ -2965,6 +2977,7 @@ def process(card: dict, cfg: dict, fx: Effects, lpath=None) -> str:
             ledger.append_event("update", cid, {"pr": pr, "runner_resume": card["runner_resume"]}, lpath)
             out = finish(card, cfg, fx, lpath, tree, branch, head, pr)
             keep = out.startswith("waiting")
+            outcome = out
             return out
         except Transient as exc:
             ledger.append_event("note", cid, {"text": f"[مشغّل] عابر في الجولة {round_no}: {exc}"[:400], "by": BY}, lpath)
@@ -2988,9 +3001,14 @@ def process(card: dict, cfg: dict, fx: Effects, lpath=None) -> str:
             fx.unstage_attachments(card.pop("attachments_path", "") or "")
             if tree and not keep:
                 fx.remove_tree(tree)
+                done = card.get("runner_resume") or {}
+                if outcome in MERGED_OUTCOMES:
+                    fx.drop_merged_branch(done.get("branch", ""), done.get("head", ""))
     return "referred"
 
 
+# نتائجُ يكون فيها طلبُ البطاقة مدموجًا: «merged» دُمج ولم يظهر على الإنتاج خلال المهلة، ومحتواه في main على أيّ حال
+MERGED_OUTCOMES = ("published", "merged")
 NO_CHANGE = "لم يُحدث النموذجُ أيَّ تغيير"
 # «بلا_تغيير» أوّلًا: رسالتُه بعد السلّم تحمل «السلّم الكامل» أيضًا
 FAIL_KINDS = (("لم يُحدث النموذجُ", "بلا_تغيير"), ("السلّم الكامل", "نموذج"), ("CI حمراء", "ci"), ("الإيداع", "إيداع"), ("تعذّر الدفع", "إيداع"),
@@ -3063,6 +3081,8 @@ def resume(card: dict, cfg: dict, fx: Effects, lpath=None) -> str:
     if not out.startswith("waiting"):
         ledger.append_event("update", card["id"], {"runner_resume": None, "waiting": None}, lpath)
         fx.remove_tree(r["tree"])
+        if out in MERGED_OUTCOMES:  # بعد إزالة الشجرة: فرعٌ مفتوحٌ في شجرةٍ لا يُحذف
+            fx.drop_merged_branch(r.get("branch", ""), r.get("head", ""))
     else:  # معروضةٌ على رأسها الحاليّ: تنتظر قرارَ المالك لا «تجهّز»، فلا يكذب سببُ الانتظار
         shown = out == "waiting_preview" and card.get("preview_seen") and card.get("preview_seen") == r.get("head")
         note_waiting(card, "waiting_owner" if shown else out, lpath)
