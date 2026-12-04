@@ -2675,7 +2675,10 @@ def hook_failures(out: str) -> str:
     return " · ".join(picked)[:HOOK_REPORT_MAX] if picked else out[-200:]
 CI_RERUN_MAX = 1  # إعادةُ عطل البنية؛ بعدها علّةُ CI لا يصلحها النموذج
 # «Unable to locate package»: فهرسُ حزم خادم CI ناقص (apt)، أسقط فحصَ الأمان على main وأوقف نشرَ 004 (2026-11-30)
-NETWORK_SIGN = re.compile(r"Temporary failure resolving|Could not resolve host|Name or service not known|TLS handshake timeout|toomanyrequests|E: Unable to locate package|E: Failed to fetch")
+# «##[warning]apt بطيء أو فشل» (و«##[notice]» في وظيفة mypy): تحذيرٌ تطبعه خطوةُ apt في سير عمل المنصّة حين تسقط محاولتُها الأولى؛ وسقوطُ الخطوة بعده يعني
+# سقوطَ الثانية أيضًا. مرآةٌ بطيئة (26 kB/s) أنهت مهلةَ 240 ثانيةً مرّتين في #1595 (2026-12-04) بلا أيّ علامة شبكة.
+# يُطابَق المطبوعُ (##[…]) لا نصُّ السكربت (::warning::) الظاهرُ في رأس الخطوة ولو لم يُنفَّذ.
+NETWORK_SIGN = re.compile(r"Temporary failure resolving|Could not resolve host|Name or service not known|TLS handshake timeout|toomanyrequests|E: Unable to locate package|E: Failed to fetch|##\[(?:warning|notice)\]apt بطيء أو فشل")
 CODE_FAIL_SIGN = re.compile(r"FAILED tests/|=+ FAILURES =+|AssertionError")  # اختبارٌ سقط: ليس عطلَ شبكةٍ ولو ظهرت علامتُها في السجلّ
 NETWORK_JOBS_MAX = 30  # سقفُ ما يُجلب سجلُّه في تشغيلٍ واحد
 VISUAL_CHECK = "لقطات الهويّة"  # اسمُ فحص CI (visual-snapshots.yml)
