@@ -265,6 +265,9 @@ def _check_scope_only(card: dict, files: list[str]) -> str:
     areas = {scope_area(f) for f in declared} - {""}
     out = [f for f in files if f not in declared and not (f.startswith("tests/") or "/tests/" in f) and scope_area(f) not in areas
            and not f.startswith(IDENTITY_RULES)  # مرجعُ الهويّة يولّده المشغّل نفسُه (regenerate) فلا يُحسب خروجاً عن النطاق
+           # خطُّ أساس الأسرار يحدّثه خطّافُ detect-secrets ويُدرجه commit_push نفسُه حين تتحرّك أسطرٌ مسجَّلة؛ وجولةُ إصلاح CI
+           # تفحص الفرعَ كلَّه فتراه، فأغلقت W-20261204-002 (#1595) وفحصُ البناء الأوّل أخضر (2026-12-04)
+           and f != SECRETS_BASELINE
            # هجرةٌ تضيف جدولاً يفرض اختبارُ الاحتفاظ ذكرَه في السياسة: فحصان متعارضان أغلقا W-20261125-003 بعد خمس جولات
            and not (f == RETENTION_POLICY and any("/migrations/" in x for x in files))]
     return ("المعيار «لا ملفّ خارج النطاق»: عُدّل خارج الملفّات المعلنة: " + ", ".join(out[:8])) if out else ""
