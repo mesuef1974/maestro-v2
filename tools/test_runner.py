@@ -147,6 +147,7 @@ class Fake(runner.Effects):
     def review_diff(self, tree): return "الفرق الكامل"
     def branch_diff(self, tree): return "فرق الفرع"
     def branch_files(self, tree): return list(getattr(self, "branch", []))
+    def own_renames(self, tree, card): return list(getattr(self, "renames", []))
     def ci_log(self, tree, pr): return "FAILED tests/test_y.py"
     def review(self, tree, card, budget):
         self.reviews = getattr(self, "reviews", 0) + 1
@@ -3728,6 +3729,72 @@ def test_ci_repair_outside_the_declared_scope_is_not_pushed(env):
     assert runner.run_cycle(CFG, fx, lp, lock) == "referred" and fx.runs == 2
     assert not any("إصلاح فحوص CI" in m for m in getattr(fx, "msgs", []))
     assert "خالف معيارًا آليًّا" in runner.OWNER_QUEUE.read_text(encoding="utf-8")
+
+
+# ── اسمٌ جديد لملفٍّ جديدٍ أعلنته البطاقة داخل نطاقها (W-20261204-005 في #1598 أُغلقت عليه، 2026-12-04) ──
+OLD_JS, NEW_JS = "static/js/ministry-followup.js", "static/js/followup-form.js"
+
+
+def test_ci_repair_that_renames_a_declared_new_file_is_pushed_and_noted(env):
+    lp, lock = env
+    _card(lp, runner_checks=["scope_only"], scope_files=[OLD_JS, "a.py"])
+
+    class Rename(NewHeads):
+        def changed(self, tree):  # البناءُ أنشأ المعلَن، والإصلاحُ سمّاه باسمٍ آخر في مجلّده
+            return [OLD_JS, NEW_JS] if self.runs > 1 else [OLD_JS, "a.py"]
+
+        def commit_push(self, tree, branch, files, msg):
+            self.msgs = [*getattr(self, "msgs", []), msg]
+            return super().commit_push(tree, branch, files, msg)
+
+    fx = Rename()
+    fx.ci, fx.failed, fx.branch, fx.renames = "red", ["pytest shard 5/8"], [OLD_JS, "a.py"], [(OLD_JS, NEW_JS)]
+    assert runner.run_cycle(CFG, fx, lp, lock) != "referred" and fx.runs == 2
+    assert any("إصلاح فحوص CI" in m for m in fx.msgs)
+    events = ledger.load_events(lp)
+    assert any(f"{OLD_JS} ← {NEW_JS}" in str((e.get("data") or {}).get("text")) for e in events if e["kind"] == "note")
+    assert ledger.reduce_state(events)["W-20261104-901"]["scope_renamed"] == [NEW_JS]
+
+
+def test_the_recorded_new_name_is_inside_the_scope_and_nothing_else_is():
+    card = {"runner_checks": ["scope_only"], "scope_files": [OLD_JS], "scope_renamed": [NEW_JS]}
+    assert runner.criteria_failures(card, [OLD_JS, NEW_JS]) == []
+    assert runner.criteria_failures(card, [NEW_JS, "static/js/other.js"])
+
+
+def _git_repo(tmp_path):
+    import subprocess
+
+    def git(*args):
+        subprocess.run(["git", *args], cwd=tmp_path, check=True, capture_output=True)
+    git("init", "-q")
+    git("config", "user.email", "t@t")
+    git("config", "user.name", "t")
+    for rel in ("static/js/existing.js", "app/views.py", "static/js/removed.js"):
+        (tmp_path / rel).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / rel).write_text("x\n", encoding="utf-8")
+    git("add", ".")
+    git("commit", "-qm", "base")
+    git("branch", "basebr")
+    (tmp_path / OLD_JS).write_text("new\n", encoding="utf-8")
+    git("add", ".")
+    git("commit", "-qm", "card")
+    return git
+
+
+def test_own_renames_pairs_only_a_declared_new_file_with_its_single_new_twin(tmp_path):
+    git = _git_repo(tmp_path)
+    fx = runner.Effects({**CFG, "base": "basebr"})
+    card = {"scope_files": [OLD_JS, "app/views.py", "static/js/removed.js"]}
+    assert fx.own_renames(str(tmp_path), card) == []  # لا إعادةَ تسمية بعد
+    (tmp_path / OLD_JS).rename(tmp_path / NEW_JS)
+    (tmp_path / "static/js/existing.js").write_text("changed\n", encoding="utf-8")  # ملفٌّ قائمٌ في الأساس لا يُقرن
+    git("rm", "-q", "static/js/removed.js")  # معلَنٌ قائمٌ في الأساس حُذف: ليس ملفًّا جديدًا للبطاقة
+    (tmp_path / "static/css").mkdir()
+    (tmp_path / "static/css/x.css").write_text("x\n", encoding="utf-8")  # مجلّدٌ وامتدادٌ آخران
+    assert fx.own_renames(str(tmp_path), card) == [(OLD_JS, NEW_JS)]
+    (tmp_path / "static/js/extra.js").write_text("x\n", encoding="utf-8")
+    assert fx.own_renames(str(tmp_path), card) == []  # بديلان في المجلّد نفسه: لا يُعرف أيّهما الاسمُ الجديد
 
 
 
