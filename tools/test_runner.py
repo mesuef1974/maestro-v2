@@ -2501,6 +2501,35 @@ def test_a_declared_menu_counts_before_its_files_are_known():
     assert runner.clashes({"scope_files": ["clinic/urls.py"], "scope_page": "/clinic/x/"}, [other])
 
 
+# ── حقلُ الصفحة وصفٌ لا مسار: W-20261204-006 و007 انتظرتا بطاقةَ الخطط من 08:10 بلا ملفٍّ مشترك (2026-12-04) ──
+CI_CARD = {"scope_files": [".github/workflows/quality-gate.yml", "tests/test_ci_axe_apt_cache.py"],
+           "scope_page": "بوابة الجودة في CI (quality-gate.yml)", "runner_checks": ["tests_in_diff", "scope_only", "no_migrations"]}
+ROADMAP_CARD = {"scope_files": ["roadmap/migrations/0112_sync.py", "tests/test_roadmap_sync_migration.py"],
+                "scope_page": "/roadmap/", "runner_checks": ["tests_in_diff", "scope_only"]}
+
+
+def test_a_bounded_card_that_cannot_add_a_route_runs_beside_the_menu_card():
+    assert not runner.menu_bound(CI_CARD) and not runner.clashes(CI_CARD, [_menu_toucher()])
+    assert not runner.menu_bound(ROADMAP_CARD) and not runner.clashes(ROADMAP_CARD, [_menu_toucher()])
+
+
+def test_a_page_card_still_waits_when_it_may_add_a_route_or_its_page_sits_in_an_app():
+    def bound(**change):
+        return runner.clashes({**ROADMAP_CARD, **change}, [_menu_toucher()])
+    assert bound(runner_checks=["tests_in_diff"])  # بلا معيار النطاق: الملفّات المعلنة تلميحٌ فقد يضيف مسارًا
+    assert bound(scope_files=[*ROADMAP_CARD["scope_files"], "shschool/urls.py"])  # urls.py معلنٌ ولو في مجلّدٍ مشترك
+    assert bound(scope_files=[*ROADMAP_CARD["scope_files"], "core/api_urls.py"])  # menu_gap يفحص *urls.py لا urls.py وحده
+    assert bound(scope_files=[*ROADMAP_CARD["scope_files"], "roadmap/views.py"])  # تطبيقٌ معلن: urls.py فيه داخل النطاق
+    assert bound(scope_files=["roadmap/tests/test_x.py"])  # ملفّ اختبارٍ داخل التطبيق يفتح مجالَه كلَّه
+    assert bound(scope_page="/roadmap/items/?x=1")  # صفحةٌ داخل تطبيق: قد يطلب menu_sibling_gap رابطَها
+    assert bound(scope_files=[*ROADMAP_CARD["scope_files"], runner.MENU_FILE])
+
+
+def test_templates_or_shared_files_alone_cannot_add_a_route():
+    card = {**ROADMAP_CARD, "scope_files": ["templates/roadmap/board.html", "core/permissions.py", "static/css/x.css"]}
+    assert not runner.menu_bound(card)
+
+
 def test_pr_files_accumulate_across_commits():
     r = {"files": ["b.py"]}
     runner.note_files(r, ["a.py", "b.py"])

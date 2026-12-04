@@ -2583,9 +2583,23 @@ def awaiting_owner(card: dict) -> bool:
 
 
 def menu_bound(card: dict) -> bool:
-    """قبل تشغيلها: قد تلمس القائمةَ إن أعلنتها، أو كانت لها صفحةٌ يُطلب رابطُها، أو لم تُعلن نطاقًا."""
+    """قبل تشغيلها: قد تلمس القائمةَ إن أعلنتها، أو لم تُعلن نطاقًا، أو كانت لها صفحةٌ قد يُطلب رابطُها.
+
+    ورابطُ الصفحة لا يُطلب إلّا من مصدرين: menu_gap حين يضيف الطلب مسارًا في urls.py، وmenu_sibling_gap لصفحةٍ داخل تطبيق
+    (مقطعان فأكثر). فحقلُ الصفحة وحده لا يكفي: W-20261204-006 (quality-gate.yml) و007 (هجرة /roadmap/) انتظرتا
+    من 08:10 بطاقةَ الخطط وملفّاتُها لا تتقاطع معهما، لأنّ صفحتهما وصفٌ لا مسارٌ جديد (2026-12-04).
+    ومعيارُ «لا ملفّ خارج النطاق» وحده يجعل النطاقَ قيدًا: بلا *urls.py معلن ولا ملفّ في تطبيقٍ يُفتح urls.py فيه، لا مسارَ يُضاف
+    فلا يطلب فحصٌ رابطَها. وهذا لا يمنعها لمسَ القائمة (_check_scope_only يُدخلها في كلّ نطاق): إن لمستها فـtouched_menu يحجز غيرها."""
     declared = card.get("scope_files") or []
-    return MENU_FILE in declared or bool(card.get("scope_page")) or not declared
+    if MENU_FILE in declared or not declared:
+        return True
+    page = str(card.get("scope_page") or "").split("?")[0].strip("/")
+    if not page:
+        return False
+    if "scope_only" not in (card.get("runner_checks") or []) or "/" in page:
+        return True  # نطاقٌ بلا معياره تلميحٌ لا قيد، وصفحةٌ داخل تطبيقٍ قد يطلب menu_sibling_gap رابطَها ولو لم تتغيّر مساراتُه
+    areas = {scope_area(f) for f in declared}
+    return any(f.endswith("urls.py") for f in declared) or any(a and "/" not in a and a != "tests" for a in areas)
 
 
 def touched_menu(card: dict) -> bool:
