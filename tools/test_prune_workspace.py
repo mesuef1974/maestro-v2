@@ -162,9 +162,16 @@ def test_live_tree_dbs_are_never_orphans():
     assert r["orphans"] == [] and r["kept_live"] == len(LIVE_WRONGLY_LISTED)
 
 
+HELD_FIXTURE = {"ss_identity_shahaniya_v5", "ss_w016_evidence", "ss_w008_preview", "ss_hungry_saha_c911b7"}
+
+
+def test_tracked_hold_file_parses_with_safe_names():
+    held = pw.held_names()  # الملفُّ المودَع نفسُه؛ عددُه يتغيّر بقرار المالك فلا يُثبَّت هنا
+    assert held and all(pw.SAFE_NAME.match(n) for n in held)
+
+
 def test_held_prod_seed_and_pin_db_are_kept():
-    held = pw.held_names()  # الملفُّ المودَع نفسُه
-    assert len(held) == 19 and "ss_identity_shahaniya_v5" in held
+    held = HELD_FIXTURE
     rows = [(n, 1, 0) for n in sorted(held)] + [
         ("ss_prod_review_v5", 1, 0), ("ss_preview_base", 1, 0), ("ss_w0701_031_rebased_pv", 1, 0), ("ss_gone_tree_x", 5, 0)]
     r = pw.classify_session_dbs(rows, slugs(), protected={"ss_w0701_031_rebased_pv"}, held=held)
@@ -205,8 +212,17 @@ def test_dynamic_protected_reads_pin_db_and_db_name_without_other_keys(tmp_path)
     assert pw.current_gen(state) == 73 and pw.current_gen(None) is None and pw.current_gen(tmp_path) is None
 
 
-def test_held_file_missing_is_empty_and_corrupt_raises(tmp_path):
-    assert pw.held_names(tmp_path / "none.json") == set()
+def test_held_file_missing_or_corrupt_raises_so_nothing_is_dropped(tmp_path, monkeypatch):
+    with pytest.raises(OSError):
+        pw.held_names(tmp_path / "none.json")
+    missing = tmp_path / "none.json"
+    real = pw.held_names
+    monkeypatch.setattr(pw, "_psql", lambda sql, container=None: ["ss_gone_tree|5|0"])
+    monkeypatch.setattr(pw, "live_tree_slugs", lambda repo=None: {"x_tree"})
+    monkeypatch.setattr(pw, "preview_state", lambda: None)
+    monkeypatch.setattr(pw, "held_names", lambda path=missing: real(path))
+    r = pw.scan_session_dbs()
+    assert r["orphans"] == [] and r["error"]
     bad = tmp_path / "bad.json"
     bad.write_text("{", encoding="utf-8")
     with pytest.raises(ValueError):
@@ -237,7 +253,7 @@ def test_networks_fail_closed_and_remove_refuses_foreign(monkeypatch):
     assert r["orphans"] == [] and r["error"] == "no docker"
     calls = []
     monkeypatch.setattr(pw, "_docker", lambda *a: calls.append(a) or "")
-    assert pw.remove_networks(["misk_default", "shschool_mvp_default", "schoolos-gone_default"]) == 1
+    assert pw.remove_networks(["misk_default", "shschool_mvp_default", "schoolos-gone_default"]) == ["schoolos-gone_default"]
     assert calls == [("network", "rm", "schoolos-gone_default")]
 
 
@@ -295,3 +311,14 @@ def test_runner_prune_tick_spawns_weekly_hidden(monkeypatch):
     assert seen["args"][-2:] == [str(T / "prune_workspace.py"), "--weekly"]
     assert seen["kw"]["stdin"] is runner.subprocess.DEVNULL
     assert seen["kw"]["creationflags"] == getattr(runner.subprocess, "CREATE_NO_WINDOW", 0)
+
+
+def test_apply_logs_the_names_actually_dropped_and_errors(tmp_path, monkeypatch):
+    monkeypatch.setattr(pw, "scan_session_dbs", lambda: pw.classify_session_dbs(
+        [("ss_gone_a", 5, 0), ("ss_gone_b", 7, 0)], {"x_tree"}) | {"error": None})
+    monkeypatch.setattr(pw, "scan_networks", lambda: pw.classify_networks([], set(), 0.0) | {"error": "no docker"})
+    monkeypatch.setattr(pw, "_psql", lambda sql, container=None: (_ for _ in ()).throw(RuntimeError("in use")) if "ss_gone_b" in sql else [])
+    pw.run(True, evidence=tmp_path / "ev", tmp=tmp_path / "tmp", states={}, worktrees=False, containers=False)
+    entry = pw.json.loads(pw.LOG.read_text(encoding="utf-8").splitlines()[-1])
+    assert entry["dbs_dropped"] == ["ss_gone_a"] and entry["session_dbs_dropped"] == 1 and entry["freed_db_bytes"] == 5
+    assert entry["networks_removed"] == [] and entry["errors"] == {"networks": "no docker"}

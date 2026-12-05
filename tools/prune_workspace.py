@@ -256,9 +256,7 @@ def dynamic_protected(repo: str = REPO, state: Path | None = None) -> set[str]:
 
 
 def held_names(path: Path = HOLD_FILE) -> set[str]:
-    """أسماءُ القواعد المعلَّقة بقرار المالك. ملفٌّ غائبٌ = لا تعليق؛ وملفٌّ تالفٌ يرفع خطأً فلا حذفَ على قائمةٍ ناقصة."""
-    if not path.exists():
-        return set()
+    """أسماءُ القواعد المعلَّقة بقرار المالك. الملفُّ متتبَّع، فغيابُه أو تلفُه يرفع خطأً فلا حذفَ على قائمةٍ ناقصة."""
     return {d["name"] for d in json.loads(path.read_text(encoding="utf-8"))["held"]}
 
 
@@ -328,7 +326,9 @@ def droppable(name: str, gen: int | None) -> bool:
     return bool(SESSION_DB.match(name) or TEST_DB.match(name))
 
 
-def drop_session_dbs(orphans: list[dict], container: str = DB_CONTAINER, gen: int | None = None) -> int:
+def drop_session_dbs(orphans: list[dict], container: str = DB_CONTAINER, gen: int | None = None,
+                     dropped: list[str] | None = None) -> int:
+    """يعيد البايتات المحرَّرة، ويُلحق بـ dropped اسمَ كلِّ قاعدةٍ حُذفت فعلاً (للسجلّ)."""
     freed = 0
     for o in orphans:
         name = o["name"]
@@ -337,6 +337,8 @@ def drop_session_dbs(orphans: list[dict], container: str = DB_CONTAINER, gen: in
         try:
             _psql(f'DROP DATABASE "{name}"', container)  # بلا FORCE: ترفضه بوستغريس إن اتّصل أحدٌ بعد الفحص
             freed += o["bytes"]
+            if dropped is not None:
+                dropped.append(name)
         except RuntimeError:
             pass
     return freed
@@ -400,14 +402,15 @@ def scan_networks(repo: str = REPO) -> dict:
         return classify_networks([], set(), 0.0) | {"error": str(e)}
 
 
-def remove_networks(names: list[str]) -> int:
-    removed = 0
+def remove_networks(names: list[str]) -> list[str]:
+    """يعيد أسماءَ الشبكات التي حُذفت فعلاً."""
+    removed = []
     for name in names:
         if name in KEEP_NETS or net_tree(name) is None:
             continue
         try:
             _docker("network", "rm", name)  # يرفضه docker إن التحقت بها حاويةٌ بعد الفحص
-            removed += 1
+            removed.append(name)
         except (RuntimeError, OSError, subprocess.TimeoutExpired):
             pass
     return removed
@@ -444,10 +447,15 @@ def run(apply: bool = False, evidence: Path = EVIDENCE, tmp: Path = TMP, states:
     }
     if apply:
         res["freed_bytes"] = apply_files(ev["files"], [evidence]) + apply_files(tm["files"], [tmp])
-        res["freed_db_bytes"] = drop_session_dbs(res["session_dbs"]["orphans"], gen=res["session_dbs"]["gen"])
+        res["dbs_dropped"] = []
+        res["freed_db_bytes"] = drop_session_dbs(res["session_dbs"]["orphans"], gen=res["session_dbs"]["gen"], dropped=res["dbs_dropped"])
         res["networks_removed"] = remove_networks(res["networks"]["orphans"])
+        entry = {"at": time.strftime("%Y-%m-%dT%H:%M:%S"), **{k: res[k] for k in ("evidence", "tmp", "freed_bytes", "freed_db_bytes")},
+                 "session_dbs_dropped": len(res["dbs_dropped"]), "dbs_dropped": res["dbs_dropped"],
+                 "networks_removed": res["networks_removed"], "kept_held": len(res["session_dbs"]["kept_held"]),
+                 "errors": {k: res[k]["error"] for k in ("session_dbs", "networks") if res[k]["error"]}}
         with LOG.open("a", encoding="utf-8") as fh:
-            fh.write(json.dumps({"at": time.strftime("%Y-%m-%dT%H:%M:%S"), **{k: res[k] for k in ("evidence", "tmp", "freed_bytes", "freed_db_bytes", "networks_removed")}, "session_dbs_dropped": len(res["session_dbs"]["orphans"])}, ensure_ascii=False) + chr(10))
+            fh.write(json.dumps(entry, ensure_ascii=False) + chr(10))
     return res
 
 
@@ -539,7 +547,7 @@ def main() -> int:
         for n in nw["orphans"]:
             print(f"  - {n}")
     if res["mode"] == "apply":
-        print(f"المحرَّر فعلاً من القواعد: {res['freed_db_bytes'] / 1e6:.0f} م؛ الشبكاتُ المحذوفة: {res['networks_removed']}")
+        print(f"المحرَّر فعلاً من القواعد: {res['freed_db_bytes'] / 1e6:.0f} م؛ القواعدُ المحذوفة: {len(res['dbs_dropped'])}؛ الشبكاتُ المحذوفة: {len(res['networks_removed'])}")
         print(f"المحرَّر فعلاً: {mb(res['freed_bytes'])}")
     return 0
 
