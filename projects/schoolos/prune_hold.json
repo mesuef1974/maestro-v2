@@ -1,0 +1,63 @@
+{
+  "_doc": "قواعدُ جلساتٍ يدويّةٍ بلا شجرة علّقها المالك في REP-09 (2026-12-05): 17 فيها صفوفٌ في جداول الأعمال تزيد على المصدرين (shschool_db وss_preview_base)، واثنتان لم تُقَس. prune_workspace.py لا يحذف ما هنا ولو تحقّقت شروطُه؛ حذفُ سطرٍ قرارُ المالك وحده. القواعدُ التي في اسمها prod تُبقى بقاعدةٍ في الأداة لا بهذا الملف.",
+  "decided": "2026-12-05",
+  "held": [
+    {
+      "name": "ss_confident_haibt_8c4adc_preview"
+    },
+    {
+      "name": "ss_distracted_ardinghelli_fb239e"
+    },
+    {
+      "name": "ss_distracted_ardinghelli_fb239e_preview"
+    },
+    {
+      "name": "ss_hungry_saha_c911b7"
+    },
+    {
+      "name": "ss_identity_shahaniya_v5"
+    },
+    {
+      "name": "ss_peaceful_zhukovsky_b848aa_preview"
+    },
+    {
+      "name": "ss_sec_api_audit_fixes"
+    },
+    {
+      "name": "ss_w008_pref_impact_91908b_preview"
+    },
+    {
+      "name": "ss_w008_preview"
+    },
+    {
+      "name": "ss_w016_evidence"
+    },
+    {
+      "name": "ss_w020_032_export"
+    },
+    {
+      "name": "ss_w034_proposals_0426_preview"
+    },
+    {
+      "name": "ss_w0409_027_preview"
+    },
+    {
+      "name": "ss_w0701_031_rebased_preview"
+    },
+    {
+      "name": "ss_w0701_dec_preview"
+    },
+    {
+      "name": "ss_w1015_002_survey_preview"
+    },
+    {
+      "name": "ss_w1015_018_csrf_preview"
+    },
+    {
+      "name": "ss_w1018_001_coordinator_dash_preview"
+    },
+    {
+      "name": "ss_wt033_0421_preview"
+    }
+  ]
+}

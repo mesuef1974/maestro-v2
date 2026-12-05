@@ -3445,6 +3445,17 @@ def offsite_tick() -> None:
         print(f"تعذّر تشغيل النسخة الخارجية: {exc}")
 
 
+def prune_tick() -> None:
+    """التقليمُ الأسبوعيّ في عمليّةٍ منفصلةٍ بلا نافذة (قرار المالك 2026-12-05): تقرّر prune_workspace --weekly إن حان وقتُه، وفشلُه لا يصل إلى البطاقات."""
+    try:
+        subprocess.Popen(  # noqa: S603
+            [sys.executable, "-X", "utf8", str(Path(__file__).with_name("prune_workspace.py")), "--weekly"],
+            cwd=Path(__file__).parent, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    except OSError as exc:
+        print(f"تعذّر تشغيل التقليم الأسبوعيّ: {exc}")
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="مشغّل البطاقات بلا جلسة")
     ap.add_argument("--dry", action="store_true")
@@ -3490,6 +3501,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     poll(cfg)
     offsite_tick()
+    prune_tick()
     return 0
 
 
