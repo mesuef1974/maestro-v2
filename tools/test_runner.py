@@ -1100,6 +1100,46 @@ def test_attachment_copied_into_the_diff_stops_the_card(tmp_path):
     card = {"attachments": [{"name": "s.png", "sha256": hashlib.sha256(data).hexdigest()}]}
     assert runner.attachment_leak(str(tree), ["a.py", "static/x.png", "gone.py"], card) == ["static/x.png"]
     assert runner.attachment_leak(str(tree), ["a.py"], {}) == []
+    # المسارُ مُعلَنٌ في النطاق لكنّ اسمه غيرُ اسم المرفق: يبقى تسرّبًا (صورةٌ مرجعيّةٌ على مسار صورةٍ أخرى)
+    card["scope_files"] = ["static/x.png"]
+    assert runner.attachment_leak(str(tree), ["static/x.png"], card) == ["static/x.png"]
+    assert runner.attachment_deposits(str(tree), ["static/x.png"], card) == []
+
+
+def test_attachment_declared_by_path_and_name_is_deposited_not_leaked(tmp_path):
+    """W-20261205-004: وثيقتا مصدرٍ أُرفقتا بأسماء ملفّاتهما وأُعلنت مساراتهما، فالإيداع مقصود."""
+    import hashlib
+    d = "AAdocs/ministry_data/2026_2027"
+    tree = tmp_path / "tree"
+    (tree / d).mkdir(parents=True)
+    doc, spec = b"# ext doc", b"# spec"
+    (tree / d / "ext_a.md").write_bytes(doc)
+    (tree / d / "index.md").write_text("- ext_a", encoding="utf-8")
+    (tree / "spec_copy.md").write_bytes(spec)
+    (tree / d / "ext_b.md").write_bytes(spec)  # مسارٌ مُعلَن، والمحتوى مرفقٌ آخر لا مرفقُه
+    card = {
+        "attachments": [
+            {"name": "spec.md", "sha256": hashlib.sha256(spec).hexdigest()},
+            {"name": "ext_a.md", "sha256": hashlib.sha256(doc).hexdigest()},
+            {"name": "ext_b.md", "sha256": hashlib.sha256(b"# other").hexdigest()},
+        ],
+        "scope_files": [f"{d}/ext_a.md", f"{d}/ext_b.md", f"{d}/index.md"],
+    }
+    assert runner.declared_deposits(card) == {f"{d}/ext_a.md": card["attachments"][1]["sha256"], f"{d}/ext_b.md": card["attachments"][2]["sha256"]}
+    files = [f"{d}/ext_a.md", f"{d}/index.md", "spec_copy.md", f"{d}/ext_b.md"]
+    assert runner.attachment_leak(str(tree), files, card) == ["spec_copy.md", f"{d}/ext_b.md"]
+    assert runner.attachment_deposits(str(tree), files, card) == [f"{d}/ext_a.md"]
+    # اسمٌ مطابقٌ بلا إعلان المسار: تسرّب
+    assert runner.attachment_leak(str(tree), [f"{d}/ext_a.md"], dict(card, scope_files=[])) == [f"{d}/ext_a.md"]
+
+
+def test_brief_tells_to_copy_only_declared_deposits():
+    card = {"id": "W-1", "problem": "p", "attachments_path": "C:/att", "attachments": [{"name": "ext_a.md", "sha256": "0" * 64}, {"name": "spec.md", "sha256": "1" * 64}],
+            "scope_files": ["AAdocs/x/ext_a.md"]}
+    text = runner.brief(card, "", "", "")
+    assert "ولا تنسخها إلى المستودع" in text and "ext_a.md ← AAdocs/x/ext_a.md" in text and "spec.md ←" not in text
+    plain = runner.brief(dict(card, scope_files=[]), "", "", "")
+    assert "ولا تنسخها إلى المستودع." in plain and "←" not in plain.split("ولا تنسخها إلى المستودع")[1].split("\n")[0]
 
 
 def test_prepush_env_skips_structure_and_keeps_extra_tests():
