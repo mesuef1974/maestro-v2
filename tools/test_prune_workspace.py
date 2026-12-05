@@ -249,6 +249,7 @@ def test_networks_fail_closed_and_remove_refuses_foreign(monkeypatch):
     def boom(*a, **k):
         raise RuntimeError("no docker")
     monkeypatch.setattr(pw, "_docker", boom)
+    monkeypatch.setattr(pw, "live_tree_paths", lambda repo=None: ["D:/x/w035"])  # خادمُ CI بلا D:/shschool_mvp
     r = pw.scan_networks()
     assert r["orphans"] == [] and r["error"] == "no docker"
     calls = []
