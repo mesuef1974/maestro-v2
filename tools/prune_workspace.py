@@ -2,17 +2,27 @@
 """تقليمُ مخلّفات العمل (W-20261014-001، أمر المالك 2026-10-14) — عرضٌ افتراضيّاً و`--apply` للحذف.
 
     python prune_workspace.py                    عرضٌ بالأحجام لكلّ فئة (لا يحذف)
-    python prune_workspace.py --apply            يحذف ما يحقّق الشروط (فئاتُ evidence وtmp_reports فقط)
+    python prune_workspace.py --apply            يحذف ما يحقّق الشروط (evidence وtmp_reports وsession_dbs وnetworks)
     python prune_workspace.py --json             إخراج آليّ
+    python prune_workspace.py --weekly           --apply مرّةً في الأسبوع؛ يستدعيه المشغّل في كلّ دورة (قرار المالك 2026-12-05)
 
 الفئات:
   evidence  لقطات/مرفقات رأسٍ قديمٍ لبطاقةٍ منشورة؛ يُبقى manifest.json وكلُّ ملفٍّ نصّيّ (md/txt/json).
   tmp       مجلّد tmp_reports.
   worktrees (عرضٌ فقط) شجراتُ العمل الخالية من تعديلاتٍ وفرعُها مدموجٌ في main — يُحذف بـ`git worktree remove` يدويّاً.
   containers(عرضٌ فقط) حاوياتُ جلساتٍ متوقّفة (Exited).
-  session_dbs قواعدُ Postgres للجلسات (ss_<slug> وtest_ss_<slug>) التي لا شجرةَ عملٍ لها ولا اتصالَ بها — تُحذف بـ`--apply`
-             (W-20261014-028). لا تُمسّ: قاعدةُ شجرةٍ حيّة، قاعدةٌ بها اتصال، ss_main_preview وss_integration_preview
-             وأجيالُها ss_main_preview_g<N> وss_base_*؛ وأجيالُ المعاينة تُعرض عدداً وحجماً فقط (قرارُها لـ0501).
+  session_dbs قواعدُ Postgres للجلسات والاختبار التي لا شجرةَ عملٍ لها ولا اتصالَ بها — تُحذف بـ`--apply`
+             (W-20261014-028). القواعدُ نفسُها التي شغّلها المالك في سكربت REP-09 (2026-12-05):
+             - القاعدةُ لشجرةٍ مسجّلةٍ إن طابق لبُّها (الاسمُ بلا test_ss_/test_/ss_ ولا _preview/_pv) اسمَ الشجرة،
+               أو كان أحدُهما بادئةَ الآخر وطولُ اللبّ ستّةُ محارف فأكثر. فقاعدةُ التثبيت ss_<شجرة>_preview
+               وخانةُ المشغّل وقاعدةُ اختبارٍ اشتُقّت من اسم جلسةٍ أقصر تبقى ما دامت شجرتُها.
+             - لا تُمسّ: postgres وtemplate0/1 وshschool_db وss_preview_base وss_integration_preview وss_main_preview
+               وss_base_*، وكلُّ اسمٍ في preview-state/pin_db، وقيمةُ DB_NAME في .env الجذر وشجرة المعاينة،
+               وكلُّ اسمٍ فيه prod، والمعلَّقُ بقرار المالك في projects/schoolos/prune_hold.json.
+             - أجيالُ المعاينة ss_main_preview_g<N>: يُحذف الأقدمُ من الجاري (preview-state/db_gen) وحده؛
+               والجاري مجهولاً لا يُحذف منها شيء.
+  networks  شبكاتُ docker لأشجارٍ زالت (runner-runner-w-…-net وschoolos-<شجرة>_default) بلا حاويةٍ عليها،
+             وعمرُها ساعةٌ فأكثر — تُحذف بـ`--apply` (`docker network rm` يرفض شبكةً عليها حاوية).
 
 الأمان: داخل الجذر فقط؛ لا روابطَ رمزيّة؛ لا يمسّ رأساً معتمداً لم يُنشر؛ ترفض ما حالتُه مجهولةٌ في الدفتر؛
 سماحُ الرأس الأخير ثلاثةُ أيّام؛ سجلٌّ بالأحجام في prune_log.jsonl.
@@ -145,10 +155,18 @@ def scan_containers() -> dict:
 
 DB_CONTAINER = "shschool-dev-db"
 REPO = "D:/shschool_mvp"
-#: لا تُحذف قطّ: المعاينةُ المركزيّة وأجيالُها والقواعدُ الأساس والنظام.
-PROTECTED_DB = re.compile(r"^(ss_main_preview(_g\d+)?|ss_integration_preview|ss_base_.*|postgres|shschool_db|template[01])$")
-PREVIEW_GEN_DB = re.compile(r"^ss_main_preview_g\d+$")
+MAIN_PREVIEW = REPO + "/.claude/worktrees/main-preview"
+#: لا تُحذف قطّ: المعاينةُ المركزيّة وبذرتُها والقواعدُ الأساس والنظام (كقائمة سكربت REP-09 الذي شغّله المالك 2026-12-05).
+PROTECTED_DB = re.compile(r"^(ss_main_preview|ss_integration_preview|ss_preview_base|ss_base_.*|postgres|shschool_db|template[01])$")
+PREVIEW_GEN_DB = re.compile(r"^ss_main_preview_g(\d+)$")
 SESSION_DB = re.compile(r"^(test_)?ss_[a-z0-9_]+$")
+#: قواعدُ اختبارٍ بلا بادئة ss_ (test_db وأمثالها): Django يعيد إنشاءها، فتُحذف إن لم تكن لها شجرةٌ ولا اتصال.
+TEST_DB = re.compile(r"^(test_[a-z0-9_]+|[a-z0-9_]+_test)$")
+SAFE_NAME = re.compile(r"^[a-z0-9_]+$")
+#: أسماءٌ علّقها المالك حتى يقرّر فيها (بياناتُ أعمالٍ زائدةٌ على المصدر)؛ حذفُ سطرٍ منها قرارُه وحده.
+HOLD_FILE = ROOT / "projects" / "schoolos" / "prune_hold.json"
+#: أقصرُ لبٍّ يُطابَق ببادئة؛ ما دونه (test_db لبُّه db) يُطابَق بالاسم كاملاً فقط.
+MIN_CORE = 6
 
 
 def tree_slug(path: str) -> str:
@@ -167,31 +185,110 @@ def _psql(sql: str, container: str = DB_CONTAINER) -> list[str]:
     return [ln for ln in r.stdout.splitlines() if ln.strip()]
 
 
-def live_tree_slugs(repo: str = REPO) -> set[str]:
-    """أسماءُ كلّ الأشجار المسجَّلة (الرئيسةُ وشجراتُ العمل)؛ فشلُ القراءة يرفع خطأً فلا حذفَ على أساس قائمةٍ فارغة."""
+def live_tree_paths(repo: str = REPO) -> list[str]:
+    """مساراتُ كلّ الأشجار المسجَّلة (الرئيسةُ وشجراتُ العمل)؛ فشلُ القراءة يرفع خطأً فلا حذفَ على أساس قائمةٍ فارغة."""
     out = subprocess.run(["git", "worktree", "list", "--porcelain"], cwd=repo, capture_output=True, text=True, encoding="utf-8", timeout=60)
     if out.returncode != 0:
         raise RuntimeError("git worktree list failed")
-    slugs = {tree_slug(ln[9:]) for ln in out.stdout.splitlines() if ln.startswith("worktree ")}
-    if not slugs:
+    paths = [ln[9:] for ln in out.stdout.splitlines() if ln.startswith("worktree ")]
+    if not paths:
         raise RuntimeError("no worktrees listed")
-    return slugs
+    return paths
 
 
-def classify_session_dbs(rows: list[tuple[str, int, int]], slugs: set[str]) -> dict:
-    """rows = (اسم، حجم بالبايت، عددُ الاتصالات). نقيّ بلا دخولٍ ولا خروج فيُختبر."""
-    out = {"orphans": [], "kept_live": 0, "kept_connected": [], "preview_gens": {"count": 0, "bytes": 0}, "bytes": 0}
+def live_tree_slugs(repo: str = REPO) -> set[str]:
+    return {tree_slug(p) for p in live_tree_paths(repo)}
+
+
+def db_core(name: str) -> str:
+    """لبُّ اسم القاعدة: بلا البادئة (test_ss_ أو test_ أو ss_) ولا اللاحقة (_preview للتثبيت وخانة المشغّل، أو _pv)."""
+    return re.sub(r"(_preview|_pv)$", "", re.sub(r"^(test_ss_|test_|ss_)", "", name))
+
+
+def tree_for_db(name: str, slugs: set[str]) -> str | None:
+    """الشجرةُ المسجَّلة التي تخصّ القاعدة. متحفّظة: الاسمُ نفسُه، أو بادئةٌ في أيّ الاتّجاهين ولبٌّ من ستّة محارف فأكثر
+    (test_ss_determined_golick لشجرة determined-golick-5f772e اشتُقّت من اسم جلسةٍ أقصر من اسم الشجرة)."""
+    core = db_core(name)
+    for s in sorted(slugs):
+        if s == core or (len(core) >= MIN_CORE and (s.startswith(core) or core.startswith(s + "_"))):
+            return s
+    return None
+
+
+def preview_state(main_preview: str = MAIN_PREVIEW) -> Path | None:
+    """مجلّدُ preview-state لشجرة المعاينة المركزيّة (فيه db_gen وpin_db)، أو None إن تعذّر."""
+    if not Path(main_preview).is_dir():
+        return None
+    gd = _git("rev-parse", "--absolute-git-dir", cwd=main_preview).strip()
+    return Path(gd) / "preview-state" if gd else None
+
+
+def current_gen(state: Path | None) -> int | None:
+    """جيلُ قاعدة المعاينة الجاري كما يكتبه scripts/preview.sh؛ None إن لم يُقرأ فلا يُحذف جيلٌ قطّ."""
+    if state is None:
+        return None
+    try:
+        v = (state / "db_gen").read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+    return int(v) if v.isdigit() else None
+
+
+def dynamic_protected(repo: str = REPO, state: Path | None = None) -> set[str]:
+    """محميّاتُ لحظة الفحص: كلُّ ss_* في preview-state/pin_db، وقيمةُ DB_NAME في .env الجذر وشجرة المعاينة (تُقرأ ولا تُطبع)."""
+    out: set[str] = set()
+    if state is not None:
+        try:
+            out |= set(re.findall(r"\bss_[a-z0-9_]+\b", (state / "pin_db").read_text(encoding="utf-8")))
+        except OSError:
+            pass
+    for env in (Path(repo) / ".env", Path(repo) / ".claude" / "worktrees" / "main-preview" / ".env"):
+        try:
+            lines = env.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            continue
+        for ln in lines:
+            m = re.match(r"""\s*DB_NAME\s*=\s*["']?([^"'\s#]+)""", ln)
+            if m:
+                out.add(m.group(1))
+                break
+    return out
+
+
+def held_names(path: Path = HOLD_FILE) -> set[str]:
+    """أسماءُ القواعد المعلَّقة بقرار المالك. ملفٌّ غائبٌ = لا تعليق؛ وملفٌّ تالفٌ يرفع خطأً فلا حذفَ على قائمةٍ ناقصة."""
+    if not path.exists():
+        return set()
+    return {d["name"] for d in json.loads(path.read_text(encoding="utf-8"))["held"]}
+
+
+def classify_session_dbs(rows: list[tuple[str, int, int]], slugs: set[str], protected: set[str] = frozenset(),
+                         gen: int | None = None, held: set[str] = frozenset()) -> dict:
+    """rows = (اسم، حجم بالبايت، عددُ الاتصالات). نقيّ بلا دخولٍ ولا خروج فيُختبر.
+
+    المرشَّح: قاعدةُ جلسةٍ أو اختبارٍ بلا شجرةٍ مسجَّلةٍ ولا اتصال، أو جيلُ معاينةٍ أقدمُ من الجاري بلا اتصال.
+    ويُبقى: المحميّ، وما في اسمه prod والمعلَّقُ بقرار المالك (kept_held)، وما له شجرة (kept_live)، والمتّصل (kept_connected)."""
+    out = {"orphans": [], "kept_live": 0, "kept_connected": [], "kept_held": [], "preview_gens": {"count": 0, "bytes": 0},
+           "bytes": 0, "gen": gen}
     for name, size, conns in rows:
-        if PREVIEW_GEN_DB.match(name):
+        gm = PREVIEW_GEN_DB.match(name)
+        if gm:
             out["preview_gens"]["count"] += 1
             out["preview_gens"]["bytes"] += size
+        if PROTECTED_DB.match(name) or name in protected or not SAFE_NAME.match(name):
             continue
-        if PROTECTED_DB.match(name) or not SESSION_DB.match(name):
+        if gm:
+            if gen is None or int(gm.group(1)) >= gen:
+                continue
+        elif not (SESSION_DB.match(name) or TEST_DB.match(name)):
             continue
-        slug = name.removeprefix("test_").removeprefix("ss_")
-        if slug in slugs:
+        elif "prod" in name or name in held:
+            out["kept_held"].append(name)
+            continue
+        elif tree_for_db(name, slugs):
             out["kept_live"] += 1
-        elif conns > 0:
+            continue
+        if conns > 0:
             out["kept_connected"].append(name)
         else:
             out["orphans"].append({"name": name, "bytes": size})
@@ -200,7 +297,7 @@ def classify_session_dbs(rows: list[tuple[str, int, int]], slugs: set[str]) -> d
 
 
 def scan_session_dbs(repo: str = REPO, container: str = DB_CONTAINER) -> dict:
-    """عرضٌ: قواعدُ جلساتٍ بلا شجرةٍ ولا اتصال. فشلُ docker/git ⇒ خطأٌ مسجَّلٌ بلا حذف."""
+    """عرضٌ: قواعدُ جلساتٍ بلا شجرةٍ ولا اتصال. فشلُ docker أو git أو ملفّ التعليق ⇒ خطأٌ مسجَّلٌ بلا حذف."""
     try:
         rows = [
             (n, int(sz), int(c))
@@ -213,18 +310,29 @@ def scan_session_dbs(repo: str = REPO, container: str = DB_CONTAINER) -> dict:
                 )
             )
         ]
-        res = classify_session_dbs(rows, live_tree_slugs(repo))
+        state = preview_state()
+        res = classify_session_dbs(rows, live_tree_slugs(repo), dynamic_protected(repo, state), current_gen(state), held_names())
         res["error"] = None
         return res
     except Exception as e:  # noqa: BLE001 — الحاويةُ غائبةٌ أو git فاشل ⇒ لا حذف
-        return {"orphans": [], "kept_live": 0, "kept_connected": [], "preview_gens": {"count": 0, "bytes": 0}, "bytes": 0, "error": str(e)}
+        return classify_session_dbs([], set()) | {"error": str(e)}
 
 
-def drop_session_dbs(orphans: list[dict], container: str = DB_CONTAINER) -> int:
+def droppable(name: str, gen: int | None) -> bool:
+    """حارسُ ما قبل DROP مستقلٌّ عن التصنيف: اسمٌ بالنمط الآمن، غيرُ محميٍّ ولا prod، وجيلُ معاينةٍ أقدمُ من جارٍ معروف."""
+    if not SAFE_NAME.match(name) or PROTECTED_DB.match(name) or "prod" in name:
+        return False
+    gm = PREVIEW_GEN_DB.match(name)
+    if gm:
+        return gen is not None and int(gm.group(1)) < gen
+    return bool(SESSION_DB.match(name) or TEST_DB.match(name))
+
+
+def drop_session_dbs(orphans: list[dict], container: str = DB_CONTAINER, gen: int | None = None) -> int:
     freed = 0
     for o in orphans:
         name = o["name"]
-        if not SESSION_DB.match(name) or PROTECTED_DB.match(name):
+        if not droppable(name, gen):
             continue
         try:
             _psql(f'DROP DATABASE "{name}"', container)  # بلا FORCE: ترفضه بوستغريس إن اتّصل أحدٌ بعد الفحص
@@ -232,6 +340,77 @@ def drop_session_dbs(orphans: list[dict], container: str = DB_CONTAINER) -> int:
         except RuntimeError:
             pass
     return freed
+
+
+#: شبكاتٌ لا تُمسّ: المعاينةُ المركزيّة والحزمةُ الأصليّة وشبكاتُ docker الأساس (كقائمة سكربت REP-09).
+KEEP_NETS = {"schoolos-main-preview-net", "shschool_mvp_default", "bridge", "host", "none"}
+#: شبكةُ حاوية المشغّل (container_rm في runner.py) وشبكةُ compose لشجرة جلسة؛ وما سواهما ليس لنا فلا يُمسّ.
+NET_TREE = (re.compile(r"^runner-(runner-w-.+)-net$", re.IGNORECASE), re.compile(r"^schoolos-(.+)_default$"))
+#: شبكةٌ أحدثُ من ساعةٍ قد تكون في طور الإقلاع قبل أن تلتحق بها حاويتُها.
+NET_GRACE_S = 3600
+
+
+def net_tree(net: str) -> str | None:
+    """اسمُ الشجرة (بحروفٍ صغيرة) الذي تحمله الشبكة، أو None لشبكةٍ ليست من النمطين."""
+    for rx in NET_TREE:
+        m = rx.match(net)
+        if m:
+            return m.group(1).lower()
+    return None
+
+
+def classify_networks(nets: list[tuple[str, int, float]], trees: set[str], now: float) -> dict:
+    """nets = (الاسم، عددُ الحاويات عاملةً ومتوقّفة، وقتُ الإنشاء بالثواني). trees أسماءُ الأشجار بحروفٍ صغيرة. نقيّ فيُختبر."""
+    out = {"orphans": [], "kept_live": 0, "kept_used": [], "kept_young": []}
+    for name, users, created in nets:
+        t = net_tree(name)
+        if name in KEEP_NETS or t is None:
+            continue
+        if t in trees:
+            out["kept_live"] += 1
+        elif users:
+            out["kept_used"].append(name)
+        elif now - created < NET_GRACE_S:
+            out["kept_young"].append(name)
+        else:
+            out["orphans"].append(name)
+    return out
+
+
+def _docker(*args: str) -> str:
+    r = subprocess.run(["docker", *args], capture_output=True, text=True, encoding="utf-8", timeout=60, check=False)
+    if r.returncode != 0:
+        raise RuntimeError(r.stderr.strip() or "docker failed")
+    return r.stdout
+
+
+def scan_networks(repo: str = REPO) -> dict:
+    """عرضٌ: شبكاتُ أشجارٍ زالت بلا حاوية. فشلُ docker أو git ⇒ خطأٌ مسجَّلٌ بلا حذف."""
+    try:
+        trees = {Path(p).name.lower() for p in live_tree_paths(repo)}
+        nets = []
+        for name in _docker("network", "ls", "--format", "{{.Name}}").split():
+            if name in KEEP_NETS or net_tree(name) is None:
+                continue
+            users = len(_docker("ps", "-a", "-q", "--filter", f"network={name}").split())
+            created = _docker("network", "inspect", "-f", "{{.Created.Unix}}", name).strip()
+            nets.append((name, users, float(created) if created.isdigit() else time.time()))
+        return classify_networks(nets, trees, time.time()) | {"error": None}
+    except Exception as e:  # noqa: BLE001 — docker غائبٌ أو git فاشل ⇒ لا حذف
+        return classify_networks([], set(), 0.0) | {"error": str(e)}
+
+
+def remove_networks(names: list[str]) -> int:
+    removed = 0
+    for name in names:
+        if name in KEEP_NETS or net_tree(name) is None:
+            continue
+        try:
+            _docker("network", "rm", name)  # يرفضه docker إن التحقت بها حاويةٌ بعد الفحص
+            removed += 1
+        except (RuntimeError, OSError, subprocess.TimeoutExpired):
+            pass
+    return removed
 
 
 def apply_files(files: list[str], roots: list[Path]) -> int:
@@ -250,7 +429,7 @@ def apply_files(files: list[str], roots: list[Path]) -> int:
 
 
 def run(apply: bool = False, evidence: Path = EVIDENCE, tmp: Path = TMP, states: dict | None = None,
-        worktrees: bool = True, containers: bool = True, session_dbs: bool = True) -> dict:
+        worktrees: bool = True, containers: bool = True, session_dbs: bool = True, networks: bool = True) -> dict:
     states = card_states() if states is None else states
     ev, tm = scan_evidence(states, root=evidence), scan_tmp(tmp)
     res = {
@@ -261,21 +440,79 @@ def run(apply: bool = False, evidence: Path = EVIDENCE, tmp: Path = TMP, states:
         "worktrees": scan_worktrees() if worktrees else {"candidates": [], "bytes": 0},
         "containers": scan_containers() if containers else {"names": []},
         "session_dbs": scan_session_dbs() if session_dbs else classify_session_dbs([], set()) | {"error": None},
+        "networks": scan_networks() if networks else classify_networks([], set(), 0.0) | {"error": None},
     }
     if apply:
         res["freed_bytes"] = apply_files(ev["files"], [evidence]) + apply_files(tm["files"], [tmp])
-        res["freed_db_bytes"] = drop_session_dbs(res["session_dbs"]["orphans"])
+        res["freed_db_bytes"] = drop_session_dbs(res["session_dbs"]["orphans"], gen=res["session_dbs"]["gen"])
+        res["networks_removed"] = remove_networks(res["networks"]["orphans"])
         with LOG.open("a", encoding="utf-8") as fh:
-            fh.write(json.dumps({"at": time.strftime("%Y-%m-%dT%H:%M:%S"), **{k: res[k] for k in ("evidence", "tmp", "freed_bytes", "freed_db_bytes")}, "session_dbs_dropped": len(res["session_dbs"]["orphans"])}, ensure_ascii=False) + chr(10))
+            fh.write(json.dumps({"at": time.strftime("%Y-%m-%dT%H:%M:%S"), **{k: res[k] for k in ("evidence", "tmp", "freed_bytes", "freed_db_bytes", "networks_removed")}, "session_dbs_dropped": len(res["session_dbs"]["orphans"])}, ensure_ascii=False) + chr(10))
     return res
+
+
+#: حالةُ التشغيل الأسبوعيّ خارج المستودع (كحالة ledger_offsite) فلا تتّسخ شجرةُ المشغّل.
+STATE = Path(os.environ.get("PRUNE_HOME") or Path.home() / ".maestro") / "prune_state.json"
+WEEK_S = 7 * 86400
+RETRY_S = 3600  # فحصٌ فشل (docker متوقّف) يُعاد بعد ساعة لا في كلّ دورة
+LOCK_STALE_S = 3600
+
+
+def _read_state(state: Path) -> dict:
+    try:
+        return json.loads(state.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
+def due(st: dict, now: float) -> bool:
+    """مستحقٌّ إن مضى أسبوعٌ على آخر تشغيلٍ تمّ فحصُه كاملاً، وساعةٌ على آخر محاولة."""
+    return now - float(st.get("last_ok") or 0) >= WEEK_S and now - float(st.get("last_try") or 0) >= RETRY_S
+
+
+def weekly(state: Path | None = None, now: float | None = None) -> dict | None:
+    """التقليمُ الأسبوعيّ بيد المشغّل (قرار المالك 2026-12-05، بدل مهمّةٍ مجدولةٍ لم تُسجَّل قطّ): --apply بشروطه كلّها.
+
+    قفلٌ بإنشاءٍ حصريّ فلا يتزامن تشغيلان؛ والمحاولةُ تُسجَّل قبل العمل، والنجاحُ بعده إن فُحصت القواعدُ والشبكاتُ بلا خطأ.
+    يعيد None إن لم يستحقّ أو كان غيرُه جارياً."""
+    state = state or STATE
+    now = time.time() if now is None else now
+    state.parent.mkdir(parents=True, exist_ok=True)
+    lock = state.with_name(state.name + ".lock")
+    try:
+        if lock.exists() and time.time() - lock.stat().st_mtime > LOCK_STALE_S:
+            lock.unlink()  # قفلُ تشغيلٍ سقط قبل أن يحرّره
+        os.close(os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+    except OSError:
+        return None
+    try:
+        st = _read_state(state)
+        if not due(st, now):
+            return None
+        st["last_try"] = now
+        state.write_text(json.dumps(st), encoding="utf-8")
+        res = run(apply=True)
+        if res["session_dbs"]["error"] is None and res["networks"]["error"] is None:
+            st["last_ok"] = now
+            state.write_text(json.dumps(st), encoding="utf-8")
+        return res
+    finally:
+        lock.unlink(missing_ok=True)
 
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--apply", action="store_true")
     ap.add_argument("--json", action="store_true")
+    ap.add_argument("--weekly", action="store_true")
     a = ap.parse_args()
-    res = run(a.apply)
+    if a.weekly:
+        res = weekly()
+        if res is None:
+            print("التقليمُ الأسبوعيّ: غيرُ مستحقٍّ الآن أو جارٍ في عمليّةٍ أخرى")
+            return 0
+    else:
+        res = run(a.apply)
     if a.json:
         print(json.dumps(res, ensure_ascii=False))
         return 0
@@ -289,10 +526,20 @@ def main() -> int:
     if sd["error"]:
         print(f"قواعدُ الجلسات: لم تُفحص ({sd['error']}) — لا حذف")
     else:
-        print(f"قواعدُ جلساتٍ بلا شجرةٍ ولا اتصال: {len(sd['orphans'])} ({sd['bytes'] / 1e9:.2f} غ)؛ حيّةٌ محفوظة: {sd['kept_live']}؛ متّصلةٌ بلا شجرة (محفوظة): {len(sd['kept_connected'])}")
-        print(f"أجيالُ المعاينة ss_main_preview_g<N> (عرضٌ فقط، قرارُها لـ0501): {sd['preview_gens']['count']} ({sd['preview_gens']['bytes'] / 1e9:.2f} غ)")
-    if a.apply:
-        print(f"المحرَّر فعلاً من القواعد: {res['freed_db_bytes'] / 1e6:.0f} م")
+        print(f"قواعدُ بلا شجرةٍ ولا اتصال (تُحذف بـ--apply): {len(sd['orphans'])} ({sd['bytes'] / 1e9:.2f} غ)؛ لها شجرة: {sd['kept_live']}؛ متّصلةٌ بلا شجرة: {len(sd['kept_connected'])}")
+        print(f"معلّقةٌ بقرار المالك أو فيها prod (لا تُحذف): {len(sd['kept_held'])}")
+        print(f"أجيالُ المعاينة ss_main_preview_g<N>: {sd['preview_gens']['count']} ({sd['preview_gens']['bytes'] / 1e9:.2f} غ)؛ الجاري: {sd['gen'] if sd['gen'] is not None else 'مجهول (لا يُحذف جيل)'}")
+        for o in sd["orphans"]:
+            print(f"  - {o['name']} ({o['bytes'] / 1e6:.0f} م)")
+    nw = res["networks"]
+    if nw["error"]:
+        print(f"الشبكات: لم تُفحص ({nw['error']}) — لا حذف")
+    else:
+        print(f"شبكاتُ أشجارٍ زالت بلا حاوية (تُحذف بـ--apply): {len(nw['orphans'])}؛ عليها حاوية: {len(nw['kept_used'])}؛ أحدثُ من ساعة: {len(nw['kept_young'])}")
+        for n in nw["orphans"]:
+            print(f"  - {n}")
+    if res["mode"] == "apply":
+        print(f"المحرَّر فعلاً من القواعد: {res['freed_db_bytes'] / 1e6:.0f} م؛ الشبكاتُ المحذوفة: {res['networks_removed']}")
         print(f"المحرَّر فعلاً: {mb(res['freed_bytes'])}")
     return 0
 
