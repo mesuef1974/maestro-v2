@@ -25,6 +25,13 @@ REAL_FAIL = {"FAILURE", "TIMED_OUT", "ERROR", "STARTUP_FAILURE", "ACTION_REQUIRE
 CARD = re.compile(r"W-\d{8}-\d{3}")
 RUN_ID = re.compile(r"/actions/runs/(\d+)")
 ERR_LINE = re.compile(r"(error|failed|assert|traceback|exception|✘|خطأ)", re.I)
+# مطابقٌ لمستخرج تعليق الفحص الأحمر في المنصّة (scripts/ci_pr_red_comment.py، #1620)
+ERROR_TAG = "##[error]"
+EXIT_RE = re.compile(r"Process completed with exit code \d+")
+ANSI_RE = re.compile(r"(?:\x1b|\^\[)\[[0-9;]*[A-Za-z]")  # الألوان حرفُ ESC حقيقيّ أو نصّه الحرفيّ `^[`
+TS_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\S+\s*")
+BOM = "﻿"  # أوّلُ سطرٍ في سجلّ كلّ خطوةٍ يبدأ به قبل الطابع الزمنيّ
+MAX_ERR = 160
 
 
 def _name(c: dict) -> str:
@@ -60,19 +67,59 @@ def card_of(pr: dict) -> str | None:
     return m.group(0) if m else None
 
 
+def _clean(cell: str) -> str:
+    """ينزع علامة BOM ورموز الألوان (بصيغتيها) ثم الطابع الزمنيّ من خليّة السجلّ."""
+    s = ANSI_RE.sub("", cell.replace(BOM, "")).strip()
+    return TS_RE.sub("", s).strip()
+
+
+def _kept_lines(log_text: str, job: str = "") -> list[str]:
+    """أسطرُ السجلّ نظيفةً بلا كتلة `##[group]Run ` (نصّ الخطوة وshell وenv) حتى `##[endgroup]`.
+
+    سجلُّ `--log-failed` للتشغيل كلّه يجمع وظائفه الفاشلة؛ فإن وُجدت أسطرٌ لوظيفةٍ باسم الفحص قُصر عليها، وإلا السجلُّ كلّه.
+    """
+    rows = [ln.split("\t") for ln in (log_text or "").splitlines()]
+    if job and any(len(c) >= 3 and c[0] == job for c in rows):
+        rows = [c for c in rows if len(c) >= 3 and c[0] == job]
+    out: list[str] = []
+    in_run = False
+    step: tuple[str, str] | None = None
+    for cols in rows:
+        if len(cols) >= 3 and (cols[0], cols[1]) != step:
+            step, in_run = (cols[0], cols[1]), False  # كتلةٌ لم تُغلق لا تمتدّ إلى خطوةٍ أخرى
+        s = _clean(cols[-1])
+        if s.startswith("##[group]Run "):
+            in_run = True
+        elif s.startswith("##[endgroup]") and in_run:
+            in_run = False
+        elif not in_run:
+            out.append(s)
+    return out
+
+
+def pick_error(log_text: str, job: str = "") -> str:
+    """أوّلُ سطر خطأ خارج كتل Run، بالترتيب: ##[error] (ما عدا exit code)، ثم ERR_LINE، ثم سطر exit code."""
+    lines = _kept_lines(log_text, job)
+    for s in lines:
+        body = s.removeprefix(ERROR_TAG).strip()
+        if s.startswith(ERROR_TAG) and body and not EXIT_RE.search(body):
+            return body[:MAX_ERR]
+    for s in lines:
+        if ERR_LINE.search(s) and len(s) > 8 and not EXIT_RE.search(s):
+            return s[:MAX_ERR]
+    for s in lines:
+        if EXIT_RE.search(s):
+            return s.removeprefix(ERROR_TAG).strip()[:MAX_ERR]
+    return ""
+
+
 def first_error(check: dict, runner=None) -> str:
-    """أوّلُ سطرٍ يشبه خطأً من سجلّ الفحص الفاشل؛ نصٌّ فارغٌ إن تعذّرت القراءة (لا يُخمَّن)."""
+    """سطرُ الخطأ الفعليّ من سجلّ الفحص الفاشل؛ نصٌّ فارغٌ إن تعذّرت القراءة (لا يُخمَّن)."""
     m = RUN_ID.search(check.get("detailsUrl") or "")
     if not m:
         return ""
     run = runner or _gh_log
-    text = run(m.group(1))
-    for ln in text.splitlines():
-        s = ln.strip()
-        if ERR_LINE.search(s) and len(s) > 8:
-            s = s.split("	")[-1]  # سطرُ gh: «الوظيفة⇥الخطوة⇥الطابع النصّ»
-            return re.sub(r"^\d{4}-\d{2}-\d{2}T\S+\s*", "", s).strip()[:160]
-    return ""
+    return pick_error(run(m.group(1)), _name(check))
 
 
 def _gh_log(run_id: str) -> str:
