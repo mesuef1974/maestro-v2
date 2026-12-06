@@ -835,6 +835,49 @@ def test_direct_card_treats_a_red_approval_check_as_a_real_failure(env):
     assert _until_closed(fx, lp, lock) == "referred" and not fx.merged
 
 
+# ───────────────────────── علاجُ 2026-12-06: فحصُ «وسم تعديل البوّابة» ينتظر المالك ولا يدخل إصلاح CI ─────────────────────────
+def test_red_gate_label_check_alone_waits_for_the_owner_without_a_model_round(env):
+    """W-20261206-003: دخل الفحصُ جولةَ إصلاح CI فلم يغيّر النموذجُ شيئًا وأُغلقت البطاقةُ وطلبُها #1619 مفتوح."""
+    lp, lock = env
+    _card(lp, source="owner")
+    fx = Fake()
+    fx.ci, fx.failed = "red", [runner.OWNER_LABEL_CHECK]
+    assert runner.run_cycle(CFG, fx, lp, lock) == "waiting_owner"
+    runs = fx.runs
+    assert runner.run_cycle(CFG, fx, lp, lock) == "waiting_owner" and fx.runs == runs  # لا جولةَ نموذج
+    st = _state(lp)
+    assert st["state"] == "in_progress" and not fx.removed and not fx.merged
+    assert st["waiting"]["stage"] == "waiting_owner" and runner.awaiting_owner(st)
+    queue = runner.OWNER_QUEUE.read_text(encoding="utf-8")
+    assert queue.count(runner.GATE_LABEL) == 1  # إحالةٌ واحدةٌ للرأس لا في كلّ دورة
+    fx.ci, fx.failed = "green", []  # وضع المالكُ الوسمَ فخضرّ الفحص
+    assert runner.run_cycle(CFG, fx, lp, lock) == "published" and fx.merged
+
+
+def test_gate_label_check_is_not_sent_to_the_model_with_a_real_failure(env):
+    lp, lock = env
+    _card(lp, source="owner")
+    fx = Fake()
+    fx.ci, fx.failed = "red", [runner.OWNER_LABEL_CHECK, "pytest shard 1/4"]
+    assert _until_closed(fx, lp, lock) == "referred" and not fx.merged
+    queue = runner.OWNER_QUEUE.read_text(encoding="utf-8")
+    assert "pytest shard 1/4" in queue and runner.OWNER_LABEL_CHECK not in queue
+
+
+def test_approved_preview_card_with_only_the_gate_label_red_waits_for_the_owner_not_ci(env):
+    lp, lock = env
+    _preview_card(lp)
+    fx = Fake()
+    fx.ci, fx.failed = "red", [runner.APPROVAL_CHECK, runner.OWNER_LABEL_CHECK]
+    assert runner.run_cycle(CFG, fx, lp, lock) == "waiting_preview"  # المعاينةُ لا تنتظر الوسم
+    ledger.append_event("update", "W-20261104-901", {"preview_approved": True}, lp)
+    assert runner.run_cycle(CFG, fx, lp, lock) == "waiting_ci"  # يُكتب سطرُ الاعتماد
+    fx.failed = [runner.OWNER_LABEL_CHECK]  # خضرّ فحصُ السطر وبقي الوسم
+    assert runner.run_cycle(CFG, fx, lp, lock) == "waiting_owner" and not fx.merged
+    fx.ci, fx.failed = "green", []
+    assert runner.run_cycle(CFG, fx, lp, lock) == "published" and fx.merged
+
+
 def test_gate_script_comes_from_main_not_from_the_branch(tmp_path):
     """فرعٌ يعدّل البوّابةَ في ملفّه لا يحكم نفسَه: تُقرأ نسخةُ main (cfg['base'])، وإن خلت main منها فنسخةُ الشجرة."""
     import subprocess
