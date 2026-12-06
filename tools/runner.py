@@ -1967,6 +1967,10 @@ def finish(card: dict, cfg: dict, fx: Effects, lpath, tree: str, branch: str, he
     # بطاقةُ المعاينة: فحصُ «سطر الاعتماد» أحمرُ بطبيعته حتى يُكتب السطرُ بعد اعتماد المالك، فليس فشلاً. قبل 2026-11-05 كان
     # يُعدّ فشلَ CI فتُغلق كلُّ بطاقة معاينةٍ بتقرير قبل أن تبلغ المعاينةَ أصلاً (W-20261105-001 مرّتين).
     real = [f for f in failed if not (preview and APPROVAL_CHECK in f)]
+    # فحصُ «وسم تعديل البوّابة» لا يخضرّ إلا بوسمٍ يضعه المالك بعد قراءة الفرق، فليس فشلَ شيفرةٍ يصلحه نموذج. قبل 2026-12-06
+    # دخل جولةَ إصلاح CI فلم يغيّر النموذجُ شيئًا (0.16$) وأُغلقت W-20261206-003 وطلبُها #1619 مفتوحٌ ينتظر الوسم.
+    label = [f for f in real if OWNER_LABEL_CHECK in f]
+    real = [f for f in real if OWNER_LABEL_CHECK not in f]
     infra = fx.infra_runs(tree, pr) if st != "green" else {}
     if infra:  # عطلُ البنية لا يقول شيئاً عن الشيفرة، وما يُشتقّ منه يسقط معه (#1347، #1348)
         real = [f for f in real if f not in infra and f not in DERIVED_CHECKS]
@@ -1996,8 +2000,10 @@ def finish(card: dict, cfg: dict, fx: Effects, lpath, tree: str, branch: str, he
         if fx.pr_body_of(tree, pr).strip() != body.strip():  # يُكتب مرّةً؛ فحصُ السطر يُعاد عند edited فيخضرّ في الدورة التالية
             fx.set_pr_body(tree, pr, body)
             return "waiting_ci"
-        if failed:  # السطرُ مكتوبٌ وفحصُه لم يُعَد بعد
+        if [f for f in failed if OWNER_LABEL_CHECK not in f]:  # السطرُ مكتوبٌ وفحصُه لم يُعَد بعد
             return "waiting_ci"
+    if label:
+        return wait_owner_label(card, lpath, pr, head)
     if card.get("merge_hold") and card.get("merge_released") != head:
         return hold_for_owner(card, lpath, pr, head)
     if not fx.gate_allows(tree, pr):
@@ -2404,6 +2410,16 @@ def hold_for_owner(card: dict, lpath, pr: int, head: str) -> str:
     return "waiting_owner"
 
 
+def wait_owner_label(card: dict, lpath, pr: int, head: str) -> str:
+    """طلبٌ يلمس مساراتِ البوّابة ينتظر وسمَ المالك: يُقال له مرّةً لكلّ رأس، ويمضي الطلبُ وحده حين يخضرّ الفحصُ بعد الوسم."""
+    if card.get("label_wait_told") != head:
+        card["label_wait_told"] = head
+        ledger.append_event("update", card["id"], {"label_wait_told": head}, lpath)
+        refer(card["id"], f"الطلب {pr} يلمس مسارات البوّابة فيلزمه وسم «{GATE_LABEL}» منك بعد قراءة فرقه؛ "
+                          f"ضعه فيمضي وحده: https://github.com/sh-school/shschool_mvp/pull/{pr}")
+    return "waiting_owner"
+
+
 OWNER_MERGE_MARK = "مساراتٌ محظورةٌ على الدمج الآليّ"
 OWNER_MERGE_REMIND_S = 24 * 3600
 OWNER_MERGE_GIVE_UP_S = 14 * 24 * 3600
@@ -2646,7 +2662,8 @@ def awaiting_owner(card: dict) -> bool:
     shown = card.get("approval") == "معاينة" and not card.get("preview_approved") and card.get("preview_seen") == head
     held = card.get("merge_hold_told") == head and card.get("merge_released") != head
     owner_merge = (card.get("owner_action") or {}).get("kind") == "merge" and (card.get("owner_action") or {}).get("head") == head
-    return shown or held or owner_merge
+    label = card.get("label_wait_told") == head and (card.get("waiting") or {}).get("stage") == "waiting_owner"
+    return shown or held or owner_merge or label
 
 
 def menu_bound(card: dict) -> bool:
@@ -2768,6 +2785,8 @@ VISUAL_ON_LABEL = re.compile(r"types:\s*\[[^\]]*\blabeled\b")  # visual-snapshot
 VISUAL_PAGE = re.compile(r"(\S+\.png): ([\d.]+)%")
 ADVISORY_MARK = "استشاري"
 APPROVAL_CHECK = "سطرُ الاعتماد مطابقٌ للرأس"  # اسمُ فحص CI (pr-approval-head.yml) الذي يحمرّ حتى يُكتب السطر
+OWNER_LABEL_CHECK = "وسمُ تعديل البوّابة"  # فحصُ CI (حارسُ وسم تعديل البوّابة) يحمرّ حتى يضع المالكُ الوسم على طلبٍ يلمس مساراتها
+GATE_LABEL = "تعديل-بوابة"
 MERGE_WAIT_S = 60 * 60
 MAIN_SYNC_MAX = 2  # مرّاتُ دمج main في طلبٍ متعارض قبل إغلاقه: لا دورانَ بلا نهاية إن تجدّد التعارضُ بعد كلّ دمج
 PIN_FILE = re.compile(r"(^|/)requirements[\w.-]*\.txt$")
