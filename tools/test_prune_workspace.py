@@ -167,7 +167,8 @@ HELD_FIXTURE = {"ss_identity_shahaniya_v5", "ss_w016_evidence", "ss_w008_preview
 
 def test_tracked_hold_file_parses_with_safe_names():
     held = pw.held_names()  # الملفُّ المودَع نفسُه؛ عددُه يتغيّر بقرار المالك فلا يُثبَّت هنا
-    assert held and all(pw.SAFE_NAME.match(n) for n in held)
+    # القائمة قد تفرغ بقرار المالك؛ المطلوب أن يُقرأ الملف مجموعةً وأن تكون أسماؤه آمنة
+    assert isinstance(held, set) and all(pw.SAFE_NAME.match(n) for n in held)
 
 
 def test_held_prod_seed_and_pin_db_are_kept():
