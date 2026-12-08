@@ -128,6 +128,9 @@ class Fake(runner.Effects):
     def in_deploy_window(self, tree, pr=0): return self.window
     def healthy(self): return self.is_healthy
     def pr_state(self, tree, pr): return self.merge_state, "oid1"
+    def recent_merged(self, tree):
+        self.merged_scans = getattr(self, "merged_scans", 0) + 1
+        return dict(getattr(self, "merged_prs", {}))  # فارغٌ افتراضًا: لا تُتبنّى المغلقةُ في الاختبارات القائمة
     def pr_conflicted(self, tree, pr): return getattr(self, "conflicted", False)
     def merge_main(self, tree, branch):
         self.main_merges = getattr(self, "main_merges", []) + [branch]
@@ -3108,6 +3111,81 @@ def test_reopen_refuses_an_unrecorded_pr_and_adopts_a_merged_one(env):
     fx.contains = lambda tree, oid, prod: oid == "oid1"
     assert runner.settle_late_deploys(fx, lp) == ["W-20261104-901"] and _state(lp)["state"] == "published"
     assert not runner.reopen_card("W-20261104-901", fx, lp)[0]  # لم تعد مغلقة
+
+
+def _closed_with_pr(lp, cid, pr, **extra):
+    _card(lp, cid, state="in_progress")
+    ledger.append_event("update", cid, {"runner_resume": {"pr": pr, "branch": "b", "tree": "/t"}}, lp)
+    ledger.append_event("update", cid, {"runner_resume": None, "runner_hold": True, **extra}, lp)
+    ledger.append_event("state", cid, {"state": "closed"}, lp)
+
+
+def _merge_events(lp, cid="W-20261104-901"):
+    return [e for e in ledger.load_events(lp) if e["id"] == cid and e["kind"] == "state" and e["data"].get("merge_commit")]
+
+
+def test_a_closed_card_whose_pr_merged_later_is_adopted_and_published_by_the_cycle(env):
+    """W-20261208-005: أغلقها المشغّل بعطل CI ودمج المالكُ #1633 بعد ساعتين، فبقيت «تحتاج قرارك» وعملُها منشور.
+    الدورةُ تتبنّاها «مدموجة» بـcommit الدمج ثمّ «منشورة» حين يحمله الإنتاج، بلا شجرةٍ ولا فحوص، ومرّةً واحدة."""
+    lp, lock = env
+    _closed_with_pr(lp, "W-20261104-901", 9)
+    fx = Fake()
+    fx.merged_prs = {9: "oid1"}
+    fx.contains = lambda tree, oid, prod: oid == "oid1"  # في main وفي الإنتاج
+    runner.run_cycle(CFG, fx, lp, lock)
+    card = _state(lp)
+    assert card["state"] == "published" and not card.get("runner_hold") and not card.get("runner_resume")
+    assert [m["data"]["merge_commit"] for m in _merge_events(lp)] == ["oid1"]
+    notes = [e["data"]["text"] for e in ledger.load_events(lp) if e["kind"] == "note"]
+    assert any(t.startswith("[مشغّل] الطلب 9 دُمج") for t in notes)
+    runner.run_cycle(CFG, fx, lp, lock)
+    assert len(_merge_events(lp)) == 1 and fx.runs == 0
+
+
+def test_the_sweep_leaves_cancelled_cards_cards_closed_after_their_own_merge_and_unmerged_prs(env):
+    """الملغاةُ بقرار المالك لا تُمسّ؛ والمغلقةُ بعد دمج المشغّل نفسِه (فشلُ الصحّة ثمّ التراجع) طلبُها MERGED
+    ولم يُدمج بعد إغلاقها فلا تُقلب «منشورة»؛ وcommitُ دمجٍ ليس من سلالة main (#1619 بعد تغيّر التاريخ) لا يُتبنّى؛
+    والمغلقةُ التي لم يُدمج طلبُها تبقى مغلقة."""
+    lp, _ = env
+    _closed_with_pr(lp, "W-20261104-901", 9, owner_cancelled="مكرّرة")
+    _card(lp, "W-20261104-902", state="in_progress")
+    ledger.append_event("update", "W-20261104-902", {"runner_resume": {"pr": 10, "branch": "b", "tree": "/t"}}, lp)
+    ledger.append_event("state", "W-20261104-902", {"state": "merged", "merge_commit": "oid2"}, lp)
+    ledger.append_event("update", "W-20261104-902", {"runner_resume": None, "runner_hold": True}, lp)
+    ledger.append_event("state", "W-20261104-902", {"state": "closed"}, lp)
+    _closed_with_pr(lp, "W-20261104-903", 11)
+    _closed_with_pr(lp, "W-20261104-904", 12)
+    fx = Fake()
+    fx.merged_prs = {9: "oid1", 10: "oid2", 11: "old"}
+    fx.contains = lambda tree, oid, prod: oid != "old"
+    assert runner.adopt_merged_closed(fx, lp) == []
+    assert all(_state(lp, c)["state"] == "closed" for c in ("W-20261104-901", "W-20261104-902", "W-20261104-903", "W-20261104-904"))
+
+
+def test_the_sweep_makes_no_gh_call_without_a_closed_card_that_has_a_pr(env):
+    lp, _ = env
+    _card(lp, "W-20261104-901", state="closed")  # أُغلقت قبل أن يُفتح لها طلب
+    fx = Fake()
+    assert runner.adopt_merged_closed(fx, lp) == [] and not getattr(fx, "merged_scans", 0)
+
+
+def test_recent_merged_reads_merge_commits_in_one_call_and_fails_closed(monkeypatch):
+    """طلبٌ واحدٌ بقائمة المدموجة؛ وأيُّ عطلٍ في gh أو مخرجِه يعيد {} فلا يُتبنّى شيءٌ بظنّ."""
+    calls = []
+
+    def fake_sh(out):
+        def _sh(cmd, cwd=None, **kw):
+            calls.append(cmd)
+            return types.SimpleNamespace(returncode=0 if out.startswith("[") else 1, stdout=out, stderr="")
+        return _sh
+
+    fx = runner.Effects(CFG)
+    monkeypatch.setattr(runner, "sh", fake_sh('[{"number": 9, "mergeCommit": {"oid": "abc"}}, {"number": 10, "mergeCommit": null}]'))
+    assert fx.recent_merged("/t") == {9: "abc"}
+    assert calls[-1][:7] == ["gh", "pr", "list", "--state", "merged", "--base", "main"]
+    for bad in ("", "خطأ في الشبكة", '{"message": "x"}'):
+        monkeypatch.setattr(runner, "sh", fake_sh(bad))
+        assert fx.recent_merged("/t") == {}
 
 
 def test_decision_events_record_who_decided(env):
