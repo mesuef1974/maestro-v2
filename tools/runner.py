@@ -1967,6 +1967,11 @@ def finish(card: dict, cfg: dict, fx: Effects, lpath, tree: str, branch: str, he
     # بطاقةُ المعاينة: فحصُ «سطر الاعتماد» أحمرُ بطبيعته حتى يُكتب السطرُ بعد اعتماد المالك، فليس فشلاً. قبل 2026-11-05 كان
     # يُعدّ فشلَ CI فتُغلق كلُّ بطاقة معاينةٍ بتقرير قبل أن تبلغ المعاينةَ أصلاً (W-20261105-001 مرّتين).
     real = [f for f in failed if not (preview and APPROVAL_CHECK in f)]
+    # وسمُ البوّابة (REP-22) يضعه المالكُ لا النموذج: فحصُه الأحمرُ انتظارٌ لا فشلُ شيفرة، فلا يُرسل إلى الإصلاح ولا يدخل بصمتَه
+    # (وإلا عُدّ «الفشلَ نفسَه مرّتين» بعد إصلاحٍ صحيح). W-20261206-003 وW-20261208-001: كلُّ فحوصهما خضراءُ إلا هذا،
+    # فأُرسلتا إلى النموذج وأُغلقتا بـ«لم يُحدث النموذجُ أيَّ تغيير» وطلباهما (#1619، #1629) سليمان.
+    label = [f for f in real if GATE_LABEL_CHECK in f]
+    real = [f for f in real if f not in label]
     infra = fx.infra_runs(tree, pr) if st != "green" else {}
     if infra:  # عطلُ البنية لا يقول شيئاً عن الشيفرة، وما يُشتقّ منه يسقط معه (#1347، #1348)
         real = [f for f in real if f not in infra and f not in DERIVED_CHECKS]
@@ -1996,8 +2001,13 @@ def finish(card: dict, cfg: dict, fx: Effects, lpath, tree: str, branch: str, he
         if fx.pr_body_of(tree, pr).strip() != body.strip():  # يُكتب مرّةً؛ فحصُ السطر يُعاد عند edited فيخضرّ في الدورة التالية
             fx.set_pr_body(tree, pr, body)
             return "waiting_ci"
-        if failed:  # السطرُ مكتوبٌ وفحصُه لم يُعَد بعد
+        if [f for f in failed if f not in label]:  # السطرُ مكتوبٌ وفحصُه لم يُعَد بعد
             return "waiting_ci"
+    if label:  # بعد المعاينة لا قبلها: المالكُ يعاين ويضع الوسمَ في جلسةٍ واحدة
+        return wait_gate_label(card, lpath, pr, head)
+    if (card.get("owner_action") or {}).get("kind") == "label":  # خضرَّ الفحصُ بعد الوسم: لا يبقى «ينتظر قرارك» كاذباً
+        card["owner_action"] = None
+        ledger.append_event("update", card["id"], {"owner_action": None}, lpath)
     if card.get("merge_hold") and card.get("merge_released") != head:
         return hold_for_owner(card, lpath, pr, head)
     if not fx.gate_allows(tree, pr):
@@ -2475,6 +2485,30 @@ def wait_owner_merge(card: dict, fx: Effects, lpath, tree: str, pr: int, head: s
     return "waiting_owner_merge"
 
 
+def wait_gate_label(card: dict, lpath, pr: int, head: str, now=None) -> str:
+    """طلبٌ يمسّ مسارات البوّابة ينتظر وسمَ المالك «تعديل-بوابة»: البطاقةُ لا تُغلق ولا تحجز المسار، ولا تشغّل نموذجاً.
+
+    الوسمُ يعيد تشغيل gate-label.yml (حدث labeled) فيخضرّ، والدورةُ التالية تُكمل من البوّابة. تذكيرٌ في اليوم ثمّ إغلاقٌ
+    بتقريرٍ بعد 14 يوماً كانتظار الدمج اليدويّ؛ ورأسٌ جديدٌ يبدأ الانتظارَ من جديد."""
+    now = now or time.time
+    cid = card["id"]
+    action = card.get("owner_action") or {}
+    if action.get("kind") != "label" or action.get("head") != head:
+        action = {"kind": "label", "pr": pr, "head": head, "label": GATE_LABEL, "since": int(now()), "told": int(now()),
+                  "reason": f"وسم «{GATE_LABEL}»", "url": f"https://github.com/sh-school/shschool_mvp/pull/{pr}"}
+        card["owner_action"] = action
+        ledger.append_event("update", cid, {"owner_action": action}, lpath)
+        refer(cid, f"الطلب {pr} يمسّ مسارات البوّابة وينتظر أن تضع عليه وسم «{GATE_LABEL}»؛ بعده يُعاد الفحص وتُكمل الأتمتة من البوّابة.")
+    elif now() - float(action.get("since") or now()) > OWNER_MERGE_GIVE_UP_S:
+        raise RunnerError(f"الطلب {pr} ينتظر وسم «{GATE_LABEL}» من المالك منذ أكثر من 14 يوماً فأُغلقت البطاقةُ بتقرير")
+    elif now() - float(action.get("told") or now()) > OWNER_MERGE_REMIND_S:
+        action = dict(action, told=int(now()))
+        card["owner_action"] = action
+        ledger.append_event("update", cid, {"owner_action": action}, lpath)
+        refer(cid, f"تذكير: الطلب {pr} ما زال ينتظر وسم «{GATE_LABEL}».")
+    return "waiting_owner"
+
+
 def release_merge(cid: str, lpath=None) -> tuple[bool, str]:
     card = ledger.reduce_state(ledger.load_events(lpath)).get(cid)
     head = ((card or {}).get("runner_resume") or {}).get("head", "")
@@ -2645,7 +2679,7 @@ def awaiting_owner(card: dict) -> bool:
         return False
     shown = card.get("approval") == "معاينة" and not card.get("preview_approved") and card.get("preview_seen") == head
     held = card.get("merge_hold_told") == head and card.get("merge_released") != head
-    owner_merge = (card.get("owner_action") or {}).get("kind") == "merge" and (card.get("owner_action") or {}).get("head") == head
+    owner_merge = (card.get("owner_action") or {}).get("kind") in ("merge", "label") and (card.get("owner_action") or {}).get("head") == head
     return shown or held or owner_merge
 
 
@@ -2768,6 +2802,8 @@ VISUAL_ON_LABEL = re.compile(r"types:\s*\[[^\]]*\blabeled\b")  # visual-snapshot
 VISUAL_PAGE = re.compile(r"(\S+\.png): ([\d.]+)%")
 ADVISORY_MARK = "استشاري"
 APPROVAL_CHECK = "سطرُ الاعتماد مطابقٌ للرأس"  # اسمُ فحص CI (pr-approval-head.yml) الذي يحمرّ حتى يُكتب السطر
+GATE_LABEL_CHECK = "وسمُ تعديل البوّابة"  # اسمُ فحص CI (gate-label.yml، REP-22) الذي يحمرّ حتى يضع المالكُ الوسم
+GATE_LABEL = "تعديل-بوابة"
 MERGE_WAIT_S = 60 * 60
 MAIN_SYNC_MAX = 2  # مرّاتُ دمج main في طلبٍ متعارض قبل إغلاقه: لا دورانَ بلا نهاية إن تجدّد التعارضُ بعد كلّ دمج
 PIN_FILE = re.compile(r"(^|/)requirements[\w.-]*\.txt$")
