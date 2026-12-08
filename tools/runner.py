@@ -1777,6 +1777,18 @@ class Effects:
             return "UNKNOWN", ""
         return d.get("state", "UNKNOWN"), (d.get("mergeCommit") or {}).get("oid", "")
 
+    def recent_merged(self, tree: str) -> dict[int, str]:
+        """آخرُ الطلبات المدموجة {الرقم: commit الدمج} بطلب gh واحدٍ لكلّ دورة؛ {} عند أيّ عطلٍ فلا يُتبنّى شيءٌ بظنّ."""
+        p = sh(["gh", "pr", "list", "--state", "merged", "--base", "main", "--limit", str(ADOPT_SCAN), "--json", "number,mergeCommit"], tree, timeout=120)
+        try:
+            rows = json.loads(p.stdout or "[]")
+        except ValueError:
+            return {}
+        if not isinstance(rows, list):
+            return {}
+        return {r["number"]: (r.get("mergeCommit") or {}).get("oid", "") for r in rows
+                if isinstance(r, dict) and r.get("number") and (r.get("mergeCommit") or {}).get("oid")}
+
     def pr_conflicted(self, tree: str, pr: int) -> bool:
         return sh(["gh", "pr", "view", str(pr), "--json", "mergeStateStatus", "-q", ".mergeStateStatus"], tree).stdout.strip() == "DIRTY"
 
@@ -2988,6 +3000,34 @@ def merge_and_publish(card: dict, fx: Effects, lpath, tree: str, pr: int, r_stag
     return "waiting_deploy"
 
 
+ADOPT_SCAN = 50  # آخرُ الطلبات المدموجة التي تُطابَق بالمغلقة: نحو أسبوعٍ بوتيرة الدمج، والدمجُ بعد الإغلاق يقع خلال ساعات (#1595 بعد 20 دقيقة، #1633 بعد ساعتين)
+
+
+def adopt_merged_closed(fx: Effects, lpath=None) -> list[str]:
+    """بطاقةٌ أغلقها المشغّلُ ثمّ دُمج طلبُها بغير يده تُتبنّى «مدموجةً» في الدورة نفسها، فلا تبقى «تحتاج قرارك» وعملُها في الإنتاج:
+    W-20261206-003 (#1619) بقيت مغلقةً فأُعيدت بطاقةً جديدةً لم تجد ما تغيّره (W-20261207-004)، وW-20261208-005 (#1633) بعدها بيومين.
+    لا تُمسّ الملغاةُ بقرار المالك، ولا ما سجّله المشغّلُ مدموجًا قبل إغلاقه: تلك أُغلقت بعد دمجها (فشلُ الصحّة والتراجع)
+    وطلبُها MERGED فيبدو مدموجًا بعد الإغلاق وليس كذلك. طلبُ gh واحدٌ للدورة، ولا طلبَ إن لم تكن مرشّحة."""
+    events = ledger.load_events(lpath)
+    merged_before = {e["id"] for e in events if e.get("kind") == "state" and (e.get("data") or {}).get("merge_commit")}
+    resumes = _last_resumes(events)
+    cands = {cid: resumes[cid]["pr"] for cid, card in ledger.reduce_state(events).items()
+             if card.get("state") == "closed" and (resumes.get(cid) or {}).get("pr")
+             and cid not in merged_before and not card.get("owner_cancelled")}
+    if not cands:
+        return []
+    merged = fx.recent_merged(fx.cfg["repo"])
+    done = []
+    for cid, pr in cands.items():
+        oid = merged.get(pr, "")
+        # commitُ الدمج من سلالة main الحاليّة وإلا فلا تبنّي: تاريخٌ تغيّر بعد الدمج (#1619) يترك commitاً بلا سلفٍ مشتركٍ مع الإنتاج،
+        # فتبقى «مدموجةً» إلى الأبد لا تُسوّيها settle_late_deploys؛ وطلبٌ واحدٌ إضافيٌّ للمطابِق وحده، وهو نادر
+        if oid and fx.contains(fx.cfg["repo"], oid, "main"):
+            record_merged_after_close(cid, oid, f"[مشغّل] الطلب {pr} دُمج في main بعد إغلاق البطاقة، فسُجّلت مدموجةً وتتابع الأتمتةُ نشرَها", BY, lpath)
+            done.append(cid)
+    return done
+
+
 def settle_late_deploys(fx: Effects, lpath=None) -> list[str]:
     """بطاقةٌ دُمجت وانقضت مهلةُ النشر ثمّ نُشرت لاحقاً تُسجَّل «منشورة»، فلا تبقى «دُمجت» إلى الأبد وميزانُ يعدّ ساعاتِها
     (W-20261129-004 بقيت 17 ساعةً «البطاقةَ الآن» والإنتاجُ يحملها). الصحّةُ تُقرأ مرّةً واحدةً وفقط إن وُجدت عالقة."""
@@ -3279,14 +3319,27 @@ def note_waiting(card: dict, out: str, lpath=None, now=None) -> None:
     ledger.append_event("update", card["id"], {"waiting": {"stage": out, "text": WAIT_TEXT.get(out, out), "since": int((now or time.time)())}}, lpath)
 
 
-def last_resume(cid: str, lpath=None) -> dict:
-    """آخرُ runner_resume غيرِ فارغٍ في أحداث البطاقة: الطلبُ والفرعُ والشجرة قبل أن يصفّرها الإغلاق."""
-    found: dict = {}
-    for e in ledger.load_events(lpath):
-        r = (e.get("data") or {}).get("runner_resume") if e.get("id") == cid and e.get("kind") == "update" else None
+def _last_resumes(events: list[dict]) -> dict[str, dict]:
+    """آخرُ runner_resume غيرِ فارغٍ لكلّ بطاقة: الطلبُ والفرعُ والشجرة قبل أن يصفّرها الإغلاق؛ قراءةٌ واحدةٌ للدفتر كلِّه."""
+    found: dict[str, dict] = {}
+    for e in events:
+        r = (e.get("data") or {}).get("runner_resume") if e.get("kind") == "update" else None
         if r:
-            found = r
+            found[e["id"]] = r
     return found
+
+
+def last_resume(cid: str, lpath=None) -> dict:
+    """آخرُ runner_resume غيرِ فارغٍ في أحداث البطاقة."""
+    return _last_resumes(ledger.load_events(lpath)).get(cid, {})
+
+
+def record_merged_after_close(cid: str, oid: str, note: str, by: str, lpath=None) -> None:
+    """بطاقةٌ مغلقةٌ دُمج طلبُها بعد إغلاقها: عملُها في main، فتُسجَّل «مدموجة» بـcommit الدمج بلا شجرةٍ ولا فحوص،
+    وتُسوّيها settle_late_deploys «منشورة» حين يحمله الإنتاج. يستدعيها استئنافُ المالك وكنسُ الدورة معًا."""
+    ledger.append_event("note", cid, {"text": note, "by": by}, lpath)
+    ledger.append_event("update", cid, {"runner_hold": False, "runner_resume": None, "waiting": None}, lpath)
+    ledger.append_event("state", cid, {"state": "merged", "by": BY, "merge_commit": oid}, lpath)
 
 
 def reopen_card(cid: str, fx: Effects | None = None, lpath=None) -> tuple[bool, str]:
@@ -3302,10 +3355,7 @@ def reopen_card(cid: str, fx: Effects | None = None, lpath=None) -> tuple[bool, 
     state, oid = fx.pr_state(fx.cfg["repo"], r["pr"])
     if state == "MERGED" and oid:
         # دُمج الطلبُ بعد أن أغلقها المشغّل (W-20261204-002: أُغلقت 07:37 بمعيار النطاق ودمج المالكُ #1595 في 07:57):
-        # عملُها في main، فتُسجَّل «مدموجة» بـcommit الدمج وتُسوّيها settle_late_deploys «منشورة» حين يحمله الإنتاج.
-        ledger.append_event("note", cid, {"text": f"[مالك] استئناف: الطلب {r['pr']} مدموجٌ في main خارج المشغّل، فتُسجَّل مدموجةً وتتابع الأتمتةُ نشرَها", "by": "owner"}, lpath)
-        ledger.append_event("update", cid, {"runner_hold": False, "runner_resume": None, "waiting": None}, lpath)
-        ledger.append_event("state", cid, {"state": "merged", "by": BY, "merge_commit": oid}, lpath)
+        record_merged_after_close(cid, oid, f"[مالك] استئناف: الطلب {r['pr']} مدموجٌ في main خارج المشغّل، فتُسجَّل مدموجةً وتتابع الأتمتةُ نشرَها", "owner", lpath)
         return True, f"{cid}: الطلب {r['pr']} مدموج، فسُجّلت مدموجة وتتابع الأتمتة نشرها"
     if state == "CLOSED":  # أغلقه المشغّلُ نفسُه عند الرفض أو الفشل ولم يُدمج: يُعاد فتحُه ما دام الفرعُ باقياً (005، 2026-11-10)
         fx.reopen_pr(r["pr"])
@@ -3441,6 +3491,7 @@ def run_cycle(cfg: dict | None = None, fx: Effects | None = None, lpath=None, lo
         try:
             for waiting in inflight(ledger.reduce_state(ledger.load_events(lpath))):
                 out = resume(waiting, cfg, fx, lpath)
+            adopt_merged_closed(fx, lpath)  # قبل التسوية: المتبنّاةُ تُسجَّل «منشورة» في الدورة نفسها إن حملها الإنتاج
             settle_late_deploys(fx, lpath)
             items = ledger.reduce_state(ledger.load_events(lpath))
             if sum(not awaiting_owner(i) for i in inflight(items)) >= MAX_INFLIGHT:
