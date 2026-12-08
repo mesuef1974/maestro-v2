@@ -3981,6 +3981,76 @@ def test_merge_main_aborts_an_unresolvable_conflict_and_leaves_the_tree_clean(tm
     assert st == "" and subprocess.run(["git", "rev-parse", "HEAD"], cwd=tree, capture_output=True, text=True, check=False).stdout == before
 
 
+# ─── خطُّ أساس الأسرار المتعارض (#1636، 2026-12-08) ───
+
+def _sb(results: dict, at: str = "2026-12-06T01:00:00Z", version: str = "1.5.0") -> str:
+    """نصُّ .secrets.baseline كما يكتبه detect-secrets (indent=2 وسطرٌ أخير)."""
+    import json
+    return json.dumps({"version": version, "results": results, "generated_at": at}, indent=2) + "\n"
+
+
+SB_A, SB_B = [{"type": "Secret Keyword", "line_number": 1}], [{"type": "Secret Keyword", "line_number": 5}]
+
+
+def test_merge_secrets_baseline_takes_each_side_files_and_refuses_overlap():
+    import json
+    base = _sb({"a.py": SB_A, "b.py": SB_B})
+    a2, b2 = [dict(SB_A[0], line_number=9)], [dict(SB_B[0], line_number=7)]
+    ours = _sb({"a.py": a2, "b.py": SB_B, "c.py": SB_A}, at="2026-12-08T17:49:09Z")
+    theirs = _sb({"a.py": SB_A, "b.py": b2}, at="2026-12-08T15:47:54Z")
+    merged = runner.merge_secrets_baseline(base, ours, theirs)
+    assert merged == _sb({"a.py": a2, "b.py": b2, "c.py": SB_A}, at="2026-12-08T17:49:09Z")  # كلُّ طرفٍ ملفّاتُه، والتاريخُ الأحدث
+    assert list(json.loads(merged)["results"]) == ["a.py", "b.py", "c.py"]  # مرتّبٌ كما يكتبه detect-secrets
+    assert "b.py" not in json.loads(runner.merge_secrets_baseline(base, _sb({"a.py": SB_A}), base))["results"]  # حذفُ الفرع يبقى
+    assert runner.merge_secrets_baseline(base, ours, _sb({"a.py": [dict(SB_A[0], line_number=3)], "b.py": SB_B})) is None  # الملفُّ نفسه بطرفين
+    assert runner.merge_secrets_baseline(base, ours, _sb({"a.py": a2, "b.py": SB_B})) is not None  # التغييرُ نفسه بطرفين
+    assert runner.merge_secrets_baseline(base, _sb({"a.py": SB_A, "b.py": SB_B}, version="1.6.0"),
+                                         _sb({"a.py": SB_A, "b.py": SB_B}, version="1.7.0")) is None  # إصداران مختلفان
+    assert runner.merge_secrets_baseline(base, "{مكسور", theirs) is None
+
+
+def test_merge_main_resolves_a_secrets_baseline_conflict_and_pushes_the_branch(tmp_path):
+    import subprocess
+
+    def g(cwd, *a):
+        subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", "-c", "core.hooksPath=/dev/null", *a], cwd=cwd, check=True, capture_output=True)
+    origin, tree = tmp_path / "origin.git", tmp_path / "tree"
+    g(tmp_path, "init", "-q", "--bare", "-b", "main", str(origin))
+    g(tmp_path, "clone", "-q", str(origin), str(tree))
+    sb = tree / ".secrets.baseline"
+    sb.write_text(_sb({"a.py": SB_A, "b.py": SB_B}), encoding="utf-8", newline="\n")
+    g(tree, "add", "."), g(tree, "commit", "-qm", "base"), g(tree, "push", "-q", "origin", "HEAD:main")
+    g(tree, "checkout", "-qb", "card")
+    sb.write_text(_sb({"a.py": [dict(SB_A[0], line_number=9)], "b.py": SB_B}, at="2026-12-08T17:00:00Z"), encoding="utf-8", newline="\n")
+    g(tree, "commit", "-qam", "ours"), g(tree, "push", "-q", "origin", "card")
+    g(tree, "checkout", "-q", "main")
+    sb.write_text(_sb({"a.py": SB_A, "b.py": [dict(SB_B[0], line_number=7)]}, at="2026-12-08T15:00:00Z"), encoding="utf-8", newline="\n")
+    g(tree, "commit", "-qam", "theirs"), g(tree, "push", "-q", "origin", "main")
+    g(tree, "checkout", "-q", "card")
+    for k, v in (("user.name", "t"), ("user.email", "t@t"), ("core.hooksPath", "/dev/null")):
+        g(tree, "config", k, v)
+    head = runner.Effects(CFG).merge_main(str(tree), "card")
+    want = _sb({"a.py": [dict(SB_A[0], line_number=9)], "b.py": [dict(SB_B[0], line_number=7)]}, at="2026-12-08T17:00:00Z")
+    assert head and sb.read_text(encoding="utf-8") == want
+    assert subprocess.run(["git", "rev-parse", "card"], cwd=origin, capture_output=True, text=True, check=False).stdout.strip() == head
+
+
+def test_a_conflicted_pr_waiting_for_the_gate_label_gets_main_merged(env):
+    """#1636: وسمُ المالك وُضع والطلبُ متعارض، وGitHub لا يشغّل الحارسَ على طلبٍ متعارض؛ فلا يُنتظر الوسمُ بل يُدمج main."""
+    lp, lock = env
+    _card(lp)
+    fx = Fake()
+    fx.ci, fx.failed, fx.conflicted, fx.main_head = "red", [runner.GATE_LABEL_CHECK], True, "h2"
+    closed = []
+    fx.close_pr = lambda tree, pr: closed.append(pr)
+    assert runner.run_cycle(CFG, fx, lp, lock) == "waiting_ci" and fx.main_merges and not closed
+    r = _state(lp)["runner_resume"]
+    assert r["head"] == "h2" and r["main_syncs"] == 1 and fx.runs == 1  # بلا نموذج
+    fx.main_head = ""  # تعارضٌ تجدّد ولا يُحلّ آليًّا: يُغلق كما في الطابور
+    runner.run_cycle(CFG, fx, lp, lock)
+    assert closed and _state(lp)["state"] == "closed"
+
+
 # ─── منعُ الدوران وعقدُ الإنجاز (أفكار aitmpl، 2026-11-20) ───
 
 def test_spin_reason_catches_repeat_and_oscillation_only():

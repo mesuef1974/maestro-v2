@@ -1783,14 +1783,15 @@ class Effects:
     def merge_main(self, tree: str, branch: str) -> str:
         """يدمج origin/main في فرع الطلب ويدفعه، ويعيد الرأسَ الجديد؛ "" إن بقي تعارضٌ لا يُحلّ آليًّا (ويُلغى الدمجُ فتبقى الشجرةُ كما كانت).
 
-        التعارضُ المحلولُ آليًّا ملفّاتُ الإصدارات المثبّتة وحدَها (merge_pins)؛ وأيُّ ملفٍّ آخر متعارضٍ يُترك للإغلاق كما كان."""
+        التعارضُ المحلولُ آليًّا ملفّاتُ الإصدارات المثبّتة (merge_pins) وخطُّ أساس الأسرار (merge_secrets_baseline) وحدَها؛ وأيُّ ملفٍّ آخر متعارضٍ يُترك للإغلاق كما كان."""
         sh(["git", "fetch", "-q", "origin", "main"], tree)
         if sh(["git", "merge", "--no-edit", "origin/main"], tree).returncode:
             bad = sh(["git", "diff", "--name-only", "--diff-filter=U"], tree).stdout.split()
             merged = {}
             for f in bad:
                 sides = [sh(["git", "show", f":{n}:{f}"], tree) for n in (1, 2, 3)]
-                text = merge_pins(*(x.stdout for x in sides)) if PIN_FILE.search(f) and not any(x.returncode for x in sides) else None
+                resolve = merge_pins if PIN_FILE.search(f) else merge_secrets_baseline if BASELINE_FILE.search(f) else None
+                text = resolve(*(x.stdout for x in sides)) if resolve and not any(x.returncode for x in sides) else None
                 if text is None:
                     break
                 merged[f] = text
@@ -2004,6 +2005,8 @@ def finish(card: dict, cfg: dict, fx: Effects, lpath, tree: str, branch: str, he
         if [f for f in failed if f not in label]:  # السطرُ مكتوبٌ وفحصُه لم يُعَد بعد
             return "waiting_ci"
     if label:  # بعد المعاينة لا قبلها: المالكُ يعاين ويضع الوسمَ في جلسةٍ واحدة
+        if fx.pr_conflicted(tree, pr):  # لا يُشغَّل الحارسُ على طلبٍ متعارض فلا يخضرّ بالوسم أبدًا (#1636)
+            return sync_conflicted(card, fx, lpath, tree, pr, dict(card.get("runner_resume") or {}))
         return wait_gate_label(card, lpath, pr, head)
     if (card.get("owner_action") or {}).get("kind") == "label":  # خضرَّ الفحصُ بعد الوسم: لا يبقى «ينتظر قرارك» كاذباً
         card["owner_action"] = None
@@ -2807,6 +2810,7 @@ GATE_LABEL = "تعديل-بوابة"
 MERGE_WAIT_S = 60 * 60
 MAIN_SYNC_MAX = 2  # مرّاتُ دمج main في طلبٍ متعارض قبل إغلاقه: لا دورانَ بلا نهاية إن تجدّد التعارضُ بعد كلّ دمج
 PIN_FILE = re.compile(r"(^|/)requirements[\w.-]*\.txt$")
+BASELINE_FILE = re.compile(r"(^|/)\.secrets\.baseline$")  # خطُّ أساس detect-secrets: مولَّدٌ يتعارض بين كلّ طلبين متزامنين (#1636)
 PIN_LINE = re.compile(r"^(\s*)([A-Za-z0-9][A-Za-z0-9._-]*)(\[[^\]]*\])?(\s*==\s*)(\S+)")
 DEPLOY_WAIT_S = 120 * 60
 
@@ -2850,6 +2854,66 @@ def merge_pins(base: str, ours: str, theirs: str) -> str | None:
     return _set_pins(theirs, changes)
 
 
+def merge_secrets_baseline(base: str, ours: str, theirs: str) -> str | None:
+    """دمجٌ ثلاثيٌّ لخطّ أساس detect-secrets: ملفُّ main، وفيه مُدخلاتُ الملفّات التي غيّرها فرعُ الطلب وحدَها؛ None إن تداخلا.
+
+    W-20261208-008 (#1636): أخضرُ وعليه وسمُ المالك، وتعارضُه مع main سطرُ generated_at وأرقامُ أسطرٍ في ملفّاتٍ لا يلمسها
+    الطرفُ الآخر؛ والملفُّ يُعاد توليدُه في كلّ إيداعٍ يحرّك أسطرَ نصٍّ مستثنى، فيتعارض كلُّ طلبين متزامنين. آمنٌ = لكلّ ملفٍّ
+    مُدخلاتُ طرفٍ واحدٍ تغيّرت (أو تغيّرت في الطرفين إلى الشيء نفسه)، وكذا بقيّةُ المفاتيح؛ وgenerated_at أحدثُ الطرفين."""
+    try:
+        b, o, t = (json.loads(x) for x in (base, ours, theirs))
+    except ValueError:
+        return None
+    if not all(isinstance(x, dict) and isinstance(x.get("results"), dict) for x in (b, o, t)):
+        return None
+
+    def pick(old: dict, mine: dict, other: dict, out: dict, keys) -> bool:
+        """يضع في out تغييرَ mine لكلّ مفتاحٍ لم يغيّره other إلى شيءٍ آخر؛ False عند التداخل."""
+        for k in keys:
+            if mine.get(k) == old.get(k):
+                continue
+            if other.get(k) not in (old.get(k), mine.get(k)):
+                return False
+            if k in mine:
+                out[k] = mine[k]
+            else:
+                out.pop(k, None)
+        return True
+
+    merged = dict(t)  # ترتيبُ مفاتيح main كما هو
+    if not pick(b, o, t, merged, [k for k in {*b, *o} if k not in ("results", "generated_at")]):
+        return None
+    results = dict(t["results"])
+    if not pick(b["results"], o["results"], t["results"], results, {*b["results"], *o["results"]}):
+        return None
+    merged["results"] = dict(sorted(results.items()))
+    if "generated_at" in o or "generated_at" in t:
+        merged["generated_at"] = max(str(o.get("generated_at") or ""), str(t.get("generated_at") or ""))
+    return json.dumps(merged, indent=2) + "\n"
+
+
+def sync_conflicted(card: dict, fx: Effects, lpath, tree: str, pr: int, resume_: dict) -> str:
+    """طلبٌ متعارضٌ مع main: يُدمج main في فرعه ويعود إلى CI، أو يُغلق إن لم يُحلّ آليًّا أو تجاوز MAIN_SYNC_MAX.
+
+    يُدمج main أوّلًا فلا يضيع طلبٌ أخضر بتعارضٍ في ملفٍّ مولَّد (#1482، #1636). بطاقةُ المعاينة لا: اعتمادُ المالك مربوطٌ برأسٍ
+    رآه، والرأسُ الجديد لم يره. ويُستدعى من الطابور ومن انتظار وسم البوّابة: GitHub لا يشغّل فحوصَ طلبٍ متعارض، فلا يخضرّ
+    حارسُ الوسم بعد وضعه ويبقى الانتظارُ إلى مهلة 14 يومًا (#1636، 2026-12-08)."""
+    cid = card["id"]
+    syncs, branch = int(resume_.get("main_syncs") or 0), resume_.get("branch", "")
+    head = fx.merge_main(tree, branch) if branch and syncs < MAIN_SYNC_MAX and card.get("approval") != "معاينة" else ""
+    if head:
+        for k in ("stage", "merged_wait_since", "good"):
+            resume_.pop(k, None)
+        resume_.update(head=head, main_syncs=syncs + 1)
+        card["runner_resume"] = resume_
+        ledger.append_event("update", cid, {"runner_resume": resume_}, lpath)
+        fx.set_pr_body(tree, pr, pr_body(card, head))
+        ledger.append_event("note", cid, {"text": f"[مشغّل] تعارض دمج مع main على الطلب {pr}: دُمج main في فرعه وحُلّت الملفّات المولَّدة (الإصدارات وخطّ أساس الأسرار) آليًّا، ويعود إلى فحوص CI", "by": BY}, lpath)
+        return "waiting_ci"
+    fx.close_pr(tree, pr)
+    raise RunnerError(f"تعارض دمج مع main على الطلب {pr} لا يُحلّ آليًّا: أُغلق، فأعِد البطاقة من main")
+
+
 def merge_and_publish(card: dict, fx: Effects, lpath, tree: str, pr: int, r_stage: str = "merge", now=None) -> str:
     """الدمج ثم انتظار MERGED ثم انتظار ظهور commit الدمج في /health/؛ «منشورة» لا تُكتب قبله (ثغرة 19:00، D-521م)."""
     cid = card["id"]
@@ -2877,21 +2941,7 @@ def merge_and_publish(card: dict, fx: Effects, lpath, tree: str, pr: int, r_stag
             if state == "CLOSED" or now() - _since(card, "merged_wait", now) > MERGE_WAIT_S:
                 raise RunnerError(f"الطلب {pr} لم يُدمج ({state}) — أُخرج من الطابور أو انقضت مهلة 60 دقيقة")
             if state == "OPEN" and fx.pr_conflicted(tree, pr):  # لا يدخل الطابورَ أبداً، ويحجز خانةً ساعةً كاملة (#1355)
-                # يُدمج main في الفرع أوّلًا فلا يضيع طلبٌ أخضر بتعارضٍ في ملفّ إصدارات (#1482). بطاقةُ المعاينة لا:
-                # اعتمادُ المالك مربوطٌ برأسٍ رآه، والرأسُ الجديد لم يره.
-                syncs, branch = int(resume_.get("main_syncs") or 0), resume_.get("branch", "")
-                head = fx.merge_main(tree, branch) if branch and syncs < MAIN_SYNC_MAX and card.get("approval") != "معاينة" else ""
-                if head:
-                    for k in ("stage", "merged_wait_since", "good"):
-                        resume_.pop(k, None)
-                    resume_.update(head=head, main_syncs=syncs + 1)
-                    card["runner_resume"] = resume_
-                    ledger.append_event("update", cid, {"runner_resume": resume_}, lpath)
-                    fx.set_pr_body(tree, pr, pr_body(card, head))
-                    ledger.append_event("note", cid, {"text": f"[مشغّل] تعارض دمج مع main على الطلب {pr}: دُمج main في فرعه وحُلّت ملفّات الإصدارات آليًّا، ويعود إلى فحوص CI", "by": BY}, lpath)
-                    return "waiting_ci"
-                fx.close_pr(tree, pr)
-                raise RunnerError(f"تعارض دمج مع main على الطلب {pr} لا يُحلّ آليًّا: أُغلق، فأعِد البطاقة من main")
+                return sync_conflicted(card, fx, lpath, tree, pr, resume_)
             if state == "OPEN":
                 fx.merge(tree, pr)  # لا يزال مفتوحاً بلا طابور: يُعاد طلب الدمج (idempotent)
             if resume_ != (card.get("runner_resume") or {}):  # لا حدثَ مكرَّراً كلَّ دورة: الدفترُ للتغيّر لا للنبض
