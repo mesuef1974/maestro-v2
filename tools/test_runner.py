@@ -1331,6 +1331,47 @@ def test_red_ci_closes_after_the_repair_limit_and_keeps_the_diff(env):
     assert (runner.FAIL_DIFFS / "W-20261104-901.diff").read_text(encoding="utf-8") == "فرق الفرع"
 
 
+def test_a_red_gate_label_alone_waits_for_the_owner_with_no_model_run(env):
+    """W-20261206-003 وW-20261208-001: وسمُ البوّابة وحده أحمر ← انتظارُ المالك، لا إصلاحٌ بالنموذج ولا إغلاق."""
+    lp, lock = env
+    _card(lp)
+    fx = Fake()
+    fx.ci = "red"
+    fx.failed = [runner.GATE_LABEL_CHECK]
+    assert runner.run_cycle(CFG, fx, lp, lock) == "waiting_owner" and fx.runs == 1 and not fx.merged
+    st = ledger.reduce_state(ledger.load_events(lp))["W-20261104-901"]
+    assert st["state"] == "in_progress" and st["owner_action"]["kind"] == "label" and st["owner_action"]["pr"] == 7
+    assert runner.awaiting_owner(st) is True  # لا تحجز المسار عن البطاقات الأخرى
+    assert runner.run_cycle(CFG, fx, lp, lock) == "waiting_owner" and fx.runs == 1  # دورةٌ ثانيةٌ بلا وسم: انتظارٌ بلا نموذج
+    fx.ci = "green"  # وضع المالكُ الوسمَ فخضرّ الفحص
+    assert runner.run_cycle(CFG, fx, lp, lock) == "published" and fx.runs == 1
+    assert ledger.reduce_state(ledger.load_events(lp))["W-20261104-901"].get("owner_action") is None
+
+
+def test_gate_label_with_a_code_failure_sends_only_the_code_failure_to_the_model(env):
+    lp, lock = env
+    _card(lp)
+    fx = Fake()
+    fx.ci = "red"
+    fx.failed = ["Ruff", runner.GATE_LABEL_CHECK]
+    assert runner.run_cycle(CFG, fx, lp, lock) == "waiting_ci" and fx.runs == 2
+    assert ledger.reduce_state(ledger.load_events(lp))["W-20261104-901"]["runner_resume"]["ci_fp"] == ["Ruff"]
+    fx.failed = [runner.GATE_LABEL_CHECK]  # أصلح النموذجُ Ruff والوسمُ ناقص: انتظارٌ لا «الفشل نفسه مرّتين»
+    assert runner.run_cycle(CFG, fx, lp, lock) == "waiting_owner" and fx.runs == 2
+
+
+def test_an_approved_preview_card_waits_for_the_gate_label_instead_of_closing(env):
+    lp, _ = env
+    card = _owner_merge_card(lp)
+    fx = Fake()
+    fx.ci = "red"
+    fx.failed = [runner.GATE_LABEL_CHECK]
+    fx.pr_body_of = lambda tree, pr: runner.pr_body(card, "h1")
+    assert runner.finish(card, CFG, fx, lp, "t", "b", "h1", 7) == "waiting_owner" and fx.runs == 0 and not fx.merged
+    st = ledger.reduce_state(ledger.load_events(lp))["W-20261104-901"]
+    assert st["state"] == "in_progress" and st["owner_action"]["kind"] == "label"
+
+
 def test_ci_repair_voids_a_preview_approval(env):
     lp, lock = env
     _card(lp, approval="معاينة", source="owner", preview_approved=True)
