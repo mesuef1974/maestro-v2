@@ -1587,6 +1587,7 @@ def test_network_and_tls_errors_are_environment_not_a_model_failure(text):
     "Not logged in · Please run /login",
     "Invalid API key · Fix external API key",
     "OAuth token has expired",
+    'API Error: 401 {"type":"error","error":{"type":"authentication_error","message":"OAuth token has expired"}}',  # انتهاءٌ وسط التشغيل
     "Your session has expired. Please run /login to sign in again.",
     "some earlier line" + chr(10) + "Failed to authenticate: this login reached its time limit",
 ])

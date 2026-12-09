@@ -165,7 +165,7 @@ DOCKER_DOWN = re.compile(r"docker API|dockerDesktopLinuxEngine|Cannot connect to
 NET_DOWN = re.compile(r"ENOTFOUND|EAI_AGAIN|ECONNRESET|ETIMEDOUT|Can.t reach the API server|UNABLE_TO_VERIFY|TLS-inspecting", re.I)
 # نصوصُ claude 2.1.330 المستخرجة من البرنامج نفسه، مثبّتةٌ ببداية السطر: بطاقةٌ تعمل على شيفرة الدخول في المنصّة قد تطبع
 # «failed to authenticate» وسط كلامها، وعطلُ بيئةٍ كاذبٌ يعيدها إلى الطابور بلا نهاية. W-20261209-001 و002 أُغلقتا به في ثانيتين
-AUTH_DOWN = re.compile(r"^\s*(?:Failed to authenticate\b|Not logged in\b|Invalid API key\b|OAuth token (?:has expired|revoked)"
+AUTH_DOWN = re.compile(r"^\s*(?:Failed to authenticate\b|API Error: 401\b|Not logged in\b|Invalid API key\b|OAuth token (?:has expired|revoked)"
                        r"|(?:Your )?session (?:has )?expired\. Please run /login|Login (?:expired|reached its time limit))", re.IGNORECASE | re.MULTILINE)
 AUTH_FIX = "claude auth login"
 ESCALATE = {"haiku": "sonnet"}  # الأعلى لا يُستعمل آليّاً أبداً
