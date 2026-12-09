@@ -1,6 +1,7 @@
 """اختباراتُ المشغّل (D-519م): الاختيار، القفل، الإصلاح مرّتين، الإحالة، التراجع الآليّ، وتسجيل الكلفة."""
 import os
 import sys
+import time
 import types
 from pathlib import Path
 
@@ -1578,6 +1579,50 @@ def test_network_and_tls_errors_are_environment_not_a_model_failure(text):
     with pytest.raises(runner.EnvDown):
         runner.check_quota(text)
     runner.check_quota("ruff: 3 errors in the model's own output")  # نصٌّ عاديّ لا يُحسب عطلًا
+
+
+@pytest.mark.parametrize("text", [
+    "Failed to authenticate: OAuth session expired and could not be refreshed",  # نصُّ W-20261209-001 حرفيًّا
+    "Failed to authenticate: OAuth token revoked. Please log in again or contact your administrator.",
+    "Not logged in · Please run /login",
+    "Invalid API key · Fix external API key",
+    "OAuth token has expired",
+    "Your session has expired. Please run /login to sign in again.",
+    "some earlier line" + chr(10) + "Failed to authenticate: this login reached its time limit",
+])
+def test_expired_login_is_environment_not_a_model_failure(text):
+    with pytest.raises(runner.AuthDown) as exc:
+        runner.check_quota(text)
+    assert runner.AUTH_FIX in str(exc.value)
+
+
+@pytest.mark.parametrize("text", [
+    "عدّلتُ الخدمة فصارت ترفع PermissionDenied حين failed to authenticate المستخدم",  # كلامُ بطاقةٍ عن شيفرة الدخول
+    "the view returns 401 when the user is not logged in",
+    "tests: test_login_rejects_invalid_api_key passed",
+])
+def test_auth_words_inside_the_models_own_text_are_not_an_outage(text):
+    runner.check_quota(text)
+
+
+def test_expired_login_returns_the_card_without_closing_or_retrying_it(env):
+    lp, lock = env
+    _card(lp, request_file="web-20261209-052206")
+    runner.REQUESTS.mkdir(parents=True, exist_ok=True)
+    (runner.REQUESTS / "web-20261209-052206.done").write_text("نصّ الطلب", encoding="utf-8")
+    runner.OWNER_QUEUE.write_text(f"- بيئة {time.strftime('%Y-%m-%d')}: نفدت حصّة الاشتراك" + chr(10), encoding="utf-8")
+
+    class Expired(Fake):
+        def run_model(self, tree, prompt, model, budget):
+            runner.check_quota("Failed to authenticate: OAuth session expired and could not be refreshed")
+            return super().run_model(tree, prompt, model, budget)
+
+    assert runner.run_cycle(CFG, Expired(), lp, lock) == "env_down"
+    card = _state(lp)
+    assert card["state"] == "routed" and not card.get("fail_kind") and not card.get("runner_hold")
+    assert [p.name for p in runner.REQUESTS.iterdir()] == ["web-20261209-052206.done"]  # لا إعادةَ آليّة
+    queue = runner.OWNER_QUEUE.read_text(encoding="utf-8")
+    assert f"دخول {time.strftime('%Y-%m-%d')}" in queue and runner.AUTH_FIX in queue  # لا يُبتلع في سطر الحصّة
 
 
 def test_a_failure_line_is_what_makes_a_verify_log_actionable():
