@@ -90,6 +90,10 @@ class EnvDown(Exception):
     """عطلُ البيئة (docker): يوقف الدورة ولا يُحسب على البطاقة ولا يستهلك محاولاتها (D-521م)."""
 
 
+class AuthDown(EnvDown):
+    """انتهاءُ دخول claude: عطلُ بيئةٍ لا يزول بالانتظار كالحصّة، بل بدخول المالك؛ فله سطرُ تقريرٍ مستقلٌّ في اليوم."""
+
+
 REVIEW_MODEL = "sonnet"  # مراجعةُ القبول أقوى من منفّذ البطاقة الصغيرة، والأعلى لا يُستعمل آليّاً
 REVIEW_BUDGET_USD = 0.25
 REVIEW_DIFF_CHARS = 40000
@@ -159,6 +163,11 @@ PREVIEW_DEPS = ("shschool-dev-db", "shschool-dev-redis")  # ما يعتمد عل
 ENGINE_DIED = re.compile(r"error waiting for container|unexpected EOF|docker API|dockerDesktopLinuxEngine|Cannot connect to the Docker daemon|error during connect", re.I)
 DOCKER_DOWN = re.compile(r"docker API|dockerDesktopLinuxEngine|Cannot connect to the Docker daemon|error during connect|database system is starting up", re.I)
 NET_DOWN = re.compile(r"ENOTFOUND|EAI_AGAIN|ECONNRESET|ETIMEDOUT|Can.t reach the API server|UNABLE_TO_VERIFY|TLS-inspecting", re.I)
+# نصوصُ claude 2.1.330 المستخرجة من البرنامج نفسه، مثبّتةٌ ببداية السطر: بطاقةٌ تعمل على شيفرة الدخول في المنصّة قد تطبع
+# «failed to authenticate» وسط كلامها، وعطلُ بيئةٍ كاذبٌ يعيدها إلى الطابور بلا نهاية. W-20261209-001 و002 أُغلقتا به في ثانيتين
+AUTH_DOWN = re.compile(r"^\s*(?:Failed to authenticate\b|API Error: 401\b|Not logged in\b|Invalid API key\b|OAuth token (?:has expired|revoked)"
+                       r"|(?:Your )?session (?:has )?expired\. Please run /login|Login (?:expired|reached its time limit))", re.IGNORECASE | re.MULTILINE)
+AUTH_FIX = "claude auth login"
 ESCALATE = {"haiku": "sonnet"}  # الأعلى لا يُستعمل آليّاً أبداً
 
 
@@ -175,6 +184,8 @@ def check_quota(text: str) -> None:
     """نفادُ حصّة الاشتراك علّةُ بيئة: لا يُحسب فشلاً للنموذج ولا يصعد السلّم ولا يُغلق البطاقة."""
     if USAGE_LIMIT.search(text):
         raise EnvDown(f"نفدت حصّة الاشتراك: {text.strip()[:160]}")
+    if AUTH_DOWN.search(text):  # لا تُغلق البطاقةُ ولا تُعاد آليًّا: تعود إلى الطابور حتى يدخل المالك
+        raise AuthDown(f"انتهى دخولُ claude: نفّذ «{AUTH_FIX}» في PowerShell فتعود البطاقاتُ وحدها: {text.strip()[:160]}")
     if NET_DOWN.search(text):  # انقطاعُ الشبكة أو شهادةُ TLS علّةُ بيئةٍ كذلك: تعود البطاقةُ إلى الطابور بلا كلفةٍ ولا صعودٍ في السلّم (W-20261108-017 و020 و021)
         raise EnvDown(f"تعذّر الوصولُ إلى واجهة النموذج: {text.strip()[:160]}")
 
@@ -3461,10 +3472,10 @@ def intake_requests(cfg: dict, lpath=None) -> int:
     return n
 
 
-def report_env(msg: str, queue: Path | None = None) -> str:
-    """تقريرٌ واحدٌ فقط لعطل البيئة في اليوم؛ لا يمسّ البطاقة."""
+def report_env(msg: str, queue: Path | None = None, kind: str = "بيئة") -> str:
+    """تقريرٌ واحدٌ فقط لكلّ نوعٍ من عطل البيئة في اليوم؛ لا يمسّ البطاقة. الدخولُ نوعٌ مستقلّ: لا يُبتلع في سطر حصّةٍ سبقه."""
     queue = queue or OWNER_QUEUE
-    mark = f"بيئة {time.strftime('%Y-%m-%d')}"
+    mark = f"{kind} {time.strftime('%Y-%m-%d')}"
     if not (queue.is_file() and mark in queue.read_text(encoding="utf-8")):
         refer("RUNNER", f"{mark}: {msg}", queue)
     return "env_down"
@@ -3502,7 +3513,7 @@ def run_cycle(cfg: dict | None = None, fx: Effects | None = None, lpath=None, lo
                 return out
             return process(card, cfg, fx, lpath)
         except EnvDown as exc:
-            return report_env(str(exc))
+            return report_env(str(exc), kind="دخول" if isinstance(exc, AuthDown) else "بيئة")
     finally:
         release_lock(lock)
 
