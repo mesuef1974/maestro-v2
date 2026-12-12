@@ -978,6 +978,30 @@ def test_process_age_is_this_process_lifetime():
     assert 0 <= age < 24 * 3600 and (age > 0 or sys.platform != "win32")
 
 
+class _QosKernel:
+    def __init__(self, ok=1): self.calls, self.ok = [], ok
+    def GetCurrentProcess(self): return -1
+    def SetProcessInformation(self, handle, cls, ref, size):
+        s = ref._obj
+        self.calls.append((handle, cls, size, (s.Version, s.ControlMask, s.StateMask)))
+        return self.ok
+
+
+def test_leave_eco_mode_turns_execution_speed_throttling_off():
+    """المهمّةُ المخفيّة بأولوية 7 يضعها ويندوز في وضع الكفاءة: يُطفأ (ControlMask=1 وStateMask=0) ولا تُمسّ الأولوية."""
+    k = _QosKernel()
+    assert runner.leave_eco_mode(kernel=k) is True
+    assert k.calls == [(-1, 4, 12, (1, 1, 0))]
+    assert runner.leave_eco_mode(kernel=_QosKernel(ok=0)) is False
+
+
+def test_leave_eco_mode_never_stops_the_cycle():
+    class _Broken:
+        def GetCurrentProcess(self): raise OSError("access denied")
+    assert runner.leave_eco_mode(kernel=_Broken()) is False
+    assert runner.leave_eco_mode() is (sys.platform == "win32")
+
+
 def test_run_cycle_takes_in_a_request_that_lands_mid_cycle(env, monkeypatch):
     """طلبُ 2026-12-12 09:31:11 وصل بعد بدء الدورة بأربع ثوانٍ فانتظر خلفها 15 دقيقة: الالتقاطُ يعاد بعد المعاينة وبين المتابعات."""
     lp, lock = env

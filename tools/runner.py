@@ -959,6 +959,36 @@ def process_age_s() -> float:
         return 0.0
 
 
+PROCESS_POWER_THROTTLING = 4  # ProcessPowerThrottling في PROCESS_INFORMATION_CLASS
+POWER_THROTTLING_EXECUTION_SPEED = 0x1  # PROCESS_POWER_THROTTLING_EXECUTION_SPEED
+
+
+def leave_eco_mode(kernel=None) -> bool:
+    """يُخرج العملية من وضع الكفاءة (EcoQoS) وتبقى أولويتها 7 «أدنى من العادية» كما في المهمة المجدولة (قرار المالك 2026-12-12).
+
+    المهمّةُ مخفيّةٌ بلا نافذة (conhost --headless) فيستنتج ويندوز أنها عملٌ في الخلفية ويضعها في وضع الكفاءة، ومع الأولوية
+    الدنيا تُحرم المعالج متى انشغل الجهاز: قراءةُ الدفتر وحدها 0.1 ثانية خارجه، وفي الدورة 48-137 ثانية (cycle_timing
+    في 12-12)، ولم تنتهِ في 280 ثانية حين فُرض الوضعان معًا. ControlMask يختار آليّة سرعة التنفيذ وStateMask=0 يطفئها،
+    فلا يعود النظام إلى استنتاجه. فشلُ الاستدعاء لا يوقف الدورة."""
+    if sys.platform != "win32" and kernel is None:
+        return False
+    try:
+        import ctypes
+
+        class _ThrottlingState(ctypes.Structure):  # PROCESS_POWER_THROTTLING_STATE: ثلاثةُ ULONG بأربعة بايتات
+            _fields_ = [("Version", ctypes.c_uint32), ("ControlMask", ctypes.c_uint32), ("StateMask", ctypes.c_uint32)]
+
+        if kernel is None:
+            kernel = ctypes.WinDLL("kernel32")  # نسخةٌ مستقلّة كما في process_age_s
+            kernel.GetCurrentProcess.restype = ctypes.c_void_p
+            kernel.SetProcessInformation.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32]
+        state = _ThrottlingState(1, POWER_THROTTLING_EXECUTION_SPEED, 0)  # 1 = PROCESS_POWER_THROTTLING_CURRENT_VERSION
+        return bool(kernel.SetProcessInformation(
+            kernel.GetCurrentProcess(), PROCESS_POWER_THROTTLING, ctypes.byref(state), ctypes.sizeof(state)))
+    except (OSError, AttributeError, ValueError):
+        return False
+
+
 def _git(tree: str, *args: str) -> tuple[int, str]:
     p = sh(["git", *args], tree)
     return p.returncode, p.stdout.strip()
@@ -3686,6 +3716,7 @@ def prune_tick() -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
+    leave_eco_mode()  # قبل أيّ قراءةٍ للدفتر أو عمليةٍ فرعية
     ap = argparse.ArgumentParser(description="مشغّل البطاقات بلا جلسة")
     ap.add_argument("--dry", action="store_true")
     ap.add_argument("--approve", metavar="CARD", help="اعتماد المعاينة المعروضة على 8500")
