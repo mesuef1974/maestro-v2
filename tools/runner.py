@@ -3368,20 +3368,38 @@ def reopen_card(cid: str, fx: Effects | None = None, lpath=None) -> tuple[bool, 
         # دُمج الطلبُ بعد أن أغلقها المشغّل (W-20261204-002: أُغلقت 07:37 بمعيار النطاق ودمج المالكُ #1595 في 07:57):
         record_merged_after_close(cid, oid, f"[مالك] استئناف: الطلب {r['pr']} مدموجٌ في main خارج المشغّل، فتُسجَّل مدموجةً وتتابع الأتمتةُ نشرَها", "owner", lpath)
         return True, f"{cid}: الطلب {r['pr']} مدموج، فسُجّلت مدموجة وتتابع الأتمتة نشرها"
-    if state == "CLOSED":  # أغلقه المشغّلُ نفسُه عند الرفض أو الفشل ولم يُدمج: يُعاد فتحُه ما دام الفرعُ باقياً (005، 2026-11-10)
+    was_closed = state == "CLOSED"
+    if was_closed:  # أغلقه المشغّلُ نفسُه عند الرفض أو الفشل ولم يُدمج: يُعاد فتحُه ما دام الفرعُ باقياً (005، 2026-11-10)
         fx.reopen_pr(r["pr"])
         state, _ = fx.pr_state(fx.cfg["repo"], r["pr"])
     if state != "OPEN":
         return False, f"{cid}: الطلب {r['pr']} حالته {state} لا OPEN"
     fx.restore_tree(r["branch"], r["tree"])
+    # الاستئنافُ يأتي غالبًا بعد إصلاحٍ في main، وفحوصُ الرأس القديم الحمراءُ باقيةٌ عليه فكانت تُرسل إلى النموذج فيُغلق بـ«لم يُحدث
+    # النموذجُ أيَّ تغيير» (W-20261212-001: أحمرُ pip-audit على #1645 من 08:50، وترقيةُ Django في #1646 دُمجت 10:28). فيُدمج main في
+    # الفرع أوّلًا فتُعاد الفحوص على رأسٍ جديد، والتعارضُ الذي لا يُحلّ آليًّا يردّ الاستئنافَ قبل جولةٍ مدفوعة. ولا يُحسب في main_syncs:
+    # ذاك سقفُ الدمج الآليّ عند التعارض، والاستئنافُ بأمر المالك. بطاقةُ المعاينة لا: اعتمادُ المالك مربوطٌ برأسٍ رآه (كما في sync_conflicted).
+    synced = ""
+    if card.get("approval") != "معاينة":
+        head = fx.merge_main(r["tree"], r["branch"])
+        if not head:
+            if was_closed:
+                fx.close_pr(r["tree"], r["pr"])
+            return False, f"{cid}: تعارض دمج مع main على الطلب {r['pr']} لا يُحلّ آليًّا فلم تُستأنف: أعِد البطاقة من main"
+        if head != r.get("head"):
+            r.pop("good", None)
+            r["head"] = synced = head
     # الطلبُ OPEN فلم يُدمج: مرحلةُ ما بعد الدمج وساعتُها القديمة تُسقطان، وإلا انقضت مهلةُ الساعة في أوّل دورة (002، 2026-11-16)
     # عدّادُ محاولات الرفض يُسقط معها وإلا أُغلقت عند أوّل رفضٍ بعد الاستئناف؛ وأسبابُ السقوط (revise_fail) تبقى ليراها النموذج (003، 2026-11-17)
     stale = ("ci_fixes", "ci_fp", "ci_fp_head", "revisions", "revise_tries", "stage", "merged_wait_since", "deploy_wait_since", "oid", "main_red_seen")
     r = {k: v for k, v in r.items() if k not in stale}
-    ledger.append_event("note", cid, {"text": f"[مالك] استئناف على الطلب {r['pr']}", "by": "owner"}, lpath)
+    if synced:
+        fx.set_pr_body(r["tree"], r["pr"], pr_body(card, synced))
+    via = f"، ودُمج main في فرعه فتُعاد فحوص CI على الرأس {synced[:8]}" if synced else ""
+    ledger.append_event("note", cid, {"text": f"[مالك] استئناف على الطلب {r['pr']}{via}", "by": "owner"}, lpath)
     ledger.append_event("update", cid, {"runner_hold": False, "runner_resume": r, "waiting": None}, lpath)
     ledger.append_event("state", cid, {"state": "in_progress", "by": BY}, lpath)
-    return True, f"{cid}: استؤنفت على الطلب {r['pr']}"
+    return True, f"{cid}: استؤنفت على الطلب {r['pr']}{via}"
 
 
 def _split_list(fields: dict, key: str) -> list[str]:

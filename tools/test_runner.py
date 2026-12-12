@@ -3116,7 +3116,7 @@ def test_reopen_resumes_a_closed_card_on_its_open_pr(env):
     ledger.append_event("update", "W-20261104-901", {"runner_resume": None}, lp)
     ledger.append_event("state", "W-20261104-901", {"state": "closed"}, lp)
     fx, restored = Fake(), []
-    fx.merge_state = "OPEN"
+    fx.merge_state, fx.main_head = "OPEN", "abc"  # الفرعُ يحوي main أصلًا: الرأسُ نفسُه
     fx.restore_tree = lambda branch, tree: restored.append((branch, tree))
     ok, _ = runner.reopen_card("W-20261104-901", fx, lp)
     card = _state(lp)
@@ -3133,7 +3133,7 @@ def test_reopen_drops_the_stale_merge_wait_clock(env):
     ledger.append_event("update", "W-20261104-901", {"runner_resume": None}, lp)
     ledger.append_event("state", "W-20261104-901", {"state": "closed"}, lp)
     fx = Fake()
-    fx.merge_state = "OPEN"
+    fx.merge_state, fx.main_head = "OPEN", "abc"  # رأسٌ لم يتغيّر فيبقى good
     fx.restore_tree = lambda branch, tree: None
     assert runner.reopen_card("W-20261104-901", fx, lp)[0]
     assert _state(lp)["runner_resume"] == {"pr": 9, "branch": "claude/x", "head": "abc", "tree": "/t", "good": "g"}
@@ -3269,10 +3269,58 @@ def test_reopen_reopens_a_pr_the_runner_closed(env):
     ledger.append_event("update", "W-20261104-901", {"runner_resume": {"pr": 9, "branch": "b", "tree": "/t"}}, lp)
     ledger.append_event("update", "W-20261104-901", {"runner_resume": None}, lp)
     fx, calls = Fake(), []
-    fx.merge_state = "CLOSED"
+    fx.merge_state, fx.main_head = "CLOSED", "h1"
     fx.reopen_pr = lambda pr: (calls.append(pr), setattr(fx, "merge_state", "OPEN"))
     fx.restore_tree = lambda branch, tree: None
     assert runner.reopen_card("W-20261104-901", fx, lp)[0] and calls == [9]
+
+
+def _closed_on_pr(lp, **extra):
+    _card(lp, "W-20261104-901", state="in_progress", **extra)
+    rr = {"pr": 9, "branch": "claude/x", "head": "abc", "tree": "/t", "good": "g", "ci_fixes": 1}
+    ledger.append_event("update", "W-20261104-901", {"runner_resume": rr}, lp)
+    ledger.append_event("update", "W-20261104-901", {"runner_resume": None, "runner_hold": True}, lp)
+    ledger.append_event("state", "W-20261104-901", {"state": "closed"}, lp)
+
+
+def test_reopen_merges_main_so_ci_reruns_on_a_fresh_head(env):
+    """W-20261212-001 (2026-12-12): أُغلقت بأحمر pip-audit، وأُصلح في main بترقية Django (#1646)، فاستؤنفت على رأسها القديم
+    وأُرسلت فحوصُه الحمراءُ القديمة إلى النموذج فأُغلقت بـ«لم يُحدث النموذجُ أيَّ تغيير». الاستئنافُ يدمج main في الفرع أوّلًا."""
+    lp, _ = env
+    _closed_on_pr(lp, source="owner", approval="مباشر")
+    fx = Fake()
+    fx.merge_state, fx.main_head = "OPEN", "def45678"
+    fx.restore_tree = lambda branch, tree: None
+    ok, text = runner.reopen_card("W-20261104-901", fx, lp)
+    r = _state(lp)["runner_resume"]
+    assert ok and fx.main_merges == ["claude/x"] and "def45678" in text
+    assert r["head"] == "def45678" and "good" not in r and "main_syncs" not in r  # الاستئنافُ لا يستهلك سقفَ دمج التعارض
+    assert "الرأس def45678" in fx.pr_bodies[-1]  # سطرُ اعتماد المالك على الرأس الجديد
+    assert "دُمج main" in _state(lp)["notes"][-1]["text"]
+
+
+def test_reopen_refuses_an_unresolvable_main_conflict_before_a_paid_round(env):
+    """تعارضٌ لا يُحلّ آليًّا: لا تُستأنف ولا يُترك طلبٌ أعاد فتحَه الاستئنافُ مفتوحًا."""
+    lp, _ = env
+    _closed_on_pr(lp)
+    fx, calls = Fake(), []
+    fx.merge_state = "CLOSED"  # main_head فارغ: Fake يحاكي التعارض
+    fx.reopen_pr = lambda pr: (calls.append(pr), setattr(fx, "merge_state", "OPEN"))
+    fx.restore_tree = lambda branch, tree: None
+    ok, text = runner.reopen_card("W-20261104-901", fx, lp)
+    assert not ok and "تعارض" in text and calls == [9] and fx.closed_pr == 9
+    assert _state(lp)["state"] == "closed"
+
+
+def test_reopen_keeps_the_head_of_a_preview_card(env):
+    """بطاقةُ المعاينة لا يُدمج فيها main عند الاستئناف: اعتمادُ المالك مربوطٌ برأسٍ رآه (كما في sync_conflicted)."""
+    lp, _ = env
+    _closed_on_pr(lp, approval="معاينة")
+    fx = Fake()
+    fx.merge_state, fx.main_head = "OPEN", "def45678"
+    fx.restore_tree = lambda branch, tree: None
+    assert runner.reopen_card("W-20261104-901", fx, lp)[0]
+    assert not getattr(fx, "main_merges", []) and _state(lp)["runner_resume"]["head"] == "abc"
 
 
 def test_live_tracker_shows_gate_and_waiting_for_a_resumed_card(tmp_path):
