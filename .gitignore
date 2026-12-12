@@ -31,6 +31,7 @@ archive_local/
 # حالة التشغيل المولَّدة في الجذر (W-20261028-017): تكتبها المضخّات والخطّافات فلا تُتبَّع
 ledger/pump_*
 ledger/prepush_*
+ledger/cycle_timing.jsonl
 ledger/pr_watch_state.json
 ledger/periodic_state.json
 ledger/pending_wakes.jsonl

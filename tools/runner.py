@@ -32,6 +32,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -44,6 +45,8 @@ import ledger  # noqa: E402
 CONFIG = ROOT / "runner_config.json"
 LOCK = ROOT / "ledger" / "runner.lock"
 BEAT = ROOT / "ledger" / "runner.beat"  # نبضُ المشغّل: يُكتب أولَ كلّ دورة فيكشف ميزان توقّفَ المهمة المجدولة
+SLOW_LOG = ROOT / "ledger" / "cycle_timing.jsonl"  # خطواتُ الدورة وأوامرُها التي تجاوزت SLOW_STEP_S؛ خارج git
+SLOW_STEP_S = 30
 TIMING_LOG = ROOT / "ledger" / "prepush_timing.log"
 DB_CACHE = ROOT / "ledger"  # ledger/prepush_testdb_<بصمة>.dump، خارج git
 TEST_DB = "test_db"
@@ -907,7 +910,53 @@ AGENT_ENV = {"DJANGO_SETTINGS_MODULE": "shschool.settings.testing", "SECRET_KEY"
 def sh(cmd: list[str], cwd: str | None = None, timeout: int = 1800, inp: str | None = None,
        env_extra: dict | None = None) -> subprocess.CompletedProcess:
     env = {**os.environ, "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8", **(env_extra or {})}  # عمليةُ البوّابة تقرأ وصف الطلب بـcp1256 على ويندوز فلا يطابق سطرُ الاعتماد
-    return subprocess.run(cmd, cwd=cwd, input=inp, capture_output=True, encoding="utf-8", errors="replace", timeout=timeout, check=False, env=env)  # noqa: S603
+    t0 = time.monotonic()
+    try:
+        return subprocess.run(cmd, cwd=cwd, input=inp, capture_output=True, encoding="utf-8", errors="replace", timeout=timeout, check=False, env=env)  # noqa: S603
+    finally:  # الأمرُ البطيء يُسمّى بأوّل ثلاث كلماتٍ مقصوصة: نصُّ الطلب لا يدخل السجلّ
+        log_slow("أمر: " + " ".join(str(c)[:30] for c in cmd[:3]), time.monotonic() - t0)
+
+
+def log_slow(step: str, secs: float, path: Path | None = None) -> None:
+    """خطوةٌ أو أمرٌ تجاوز SLOW_STEP_S يُسجَّل بسطرٍ في SLOW_LOG. دورةُ 2026-12-12 09:31 دامت 15 دقيقة، ودوراتٌ غيرُها اليومَ
+    10 إلى 18 دقيقة، بلا حدثٍ في الدفتر ولا مخرَجٍ يُقرأ (المهمّةُ تعمل في طرفيّةٍ مخفيّة)، فلم تُعرف الخطوةُ التي استهلكتها."""
+    if secs < SLOW_STEP_S:
+        return
+    try:
+        with (path or SLOW_LOG).open("a", encoding="utf-8") as f:
+            f.write(json.dumps({"ts": ledger.now_doha(), "pid": os.getpid(), "step": step[:160], "secs": round(secs, 1)}, ensure_ascii=False) + "\n")
+    except OSError:
+        pass  # القياسُ لا يوقف الدورة
+
+
+@contextmanager
+def timed(step: str, clock=time.monotonic):
+    t0 = clock()
+    try:
+        yield
+    finally:
+        log_slow(step, clock() - t0)
+
+
+def process_age_s() -> float:
+    """ثوانٍ منذ أنشأ النظامُ هذه العملية (ويندوز)، و0 في غيره أو عند الخطأ. تشغيلُ 09:50 في 2026-12-12 أنشأ بطاقةَ طلبٍ
+    موجودٍ منذ 09:31 بعد 3.7 دقيقة من بدئه، والالتقاطُ أوّلُ الدورة: فيُقاس ما قبل الدورة الأولى أيضًا."""
+    if sys.platform != "win32":
+        return 0.0
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        k = ctypes.WinDLL("kernel32")  # نسخةٌ مستقلّة: ضبطُ argtypes لا يمسّ ctypes.windll المشترك
+        k.GetCurrentProcess.restype = wintypes.HANDLE
+        k.GetProcessTimes.argtypes = [wintypes.HANDLE, *[ctypes.POINTER(wintypes.FILETIME)] * 4]
+        ft = [wintypes.FILETIME() for _ in range(4)]
+        if not k.GetProcessTimes(k.GetCurrentProcess(), *[ctypes.byref(x) for x in ft]):
+            return 0.0
+        created = ((ft[0].dwHighDateTime << 32) | ft[0].dwLowDateTime) / 1e7 - 11644473600  # FILETIME: مئاتُ النانوثانية منذ 1601
+        return max(0.0, time.time() - created)
+    except (OSError, AttributeError, ValueError):
+        return 0.0
 
 
 def _git(tree: str, *args: str) -> tuple[int, str]:
@@ -3507,21 +3556,32 @@ def run_cycle(cfg: dict | None = None, fx: Effects | None = None, lpath=None, lo
         pass  # النبضُ لا يوقف الدورة
     if not acquire_lock(lock):
         return "locked"
+    t0 = time.monotonic()
     try:
-        intake_requests(cfg, lpath)
-        requeue_orphans(lpath)
-        keep_awake(ledger.reduce_state(ledger.load_events(lpath)), cfg)
+        with timed("الالتقاط"):
+            intake_requests(cfg, lpath)
+        with timed("البطاقات المنقطعة"):
+            requeue_orphans(lpath)
+        with timed("منع النوم"):
+            keep_awake(ledger.reduce_state(ledger.load_events(lpath)), cfg)
         fx = fx or Effects(cfg)
         out = "idle"
         try:
-            preview_cycle(cfg, fx, lpath)
+            with timed("المعاينة"):
+                preview_cycle(cfg, fx, lpath)
         except (OSError, ValueError) as exc:  # المعاينةُ لا توقف البطاقات
             print(f"preview: {exc}"[:200])
+        # الالتقاطُ يعاد بين الخطوات: طلبُ 2026-12-12 09:31:11 وصل بعد بدء الدورة بأربع ثوانٍ فانتظر خلفها 15 دقيقة ثمّ بدءَ تشغيلٍ تالٍ
+        intake_requests(cfg, lpath)
         try:
             for waiting in inflight(ledger.reduce_state(ledger.load_events(lpath))):
-                out = resume(waiting, cfg, fx, lpath)
-            adopt_merged_closed(fx, lpath)  # قبل التسوية: المتبنّاةُ تُسجَّل «منشورة» في الدورة نفسها إن حملها الإنتاج
-            settle_late_deploys(fx, lpath)
+                with timed(f"متابعة {waiting['id']}"):
+                    out = resume(waiting, cfg, fx, lpath)
+                intake_requests(cfg, lpath)
+            with timed("تبنّي المدموجة"):
+                adopt_merged_closed(fx, lpath)  # قبل التسوية: المتبنّاةُ تُسجَّل «منشورة» في الدورة نفسها إن حملها الإنتاج
+            with timed("تسوية النشر"):
+                settle_late_deploys(fx, lpath)
             items = ledger.reduce_state(ledger.load_events(lpath))
             if sum(not awaiting_owner(i) for i in inflight(items)) >= MAX_INFLIGHT:
                 return out
@@ -3529,11 +3589,13 @@ def run_cycle(cfg: dict | None = None, fx: Effects | None = None, lpath=None, lo
             card = pick_card(items, cfg)
             if not card:
                 return out
-            return process(card, cfg, fx, lpath)
+            with timed(f"بناء {card['id']}"):
+                return process(card, cfg, fx, lpath)
         except EnvDown as exc:
             return report_env(str(exc), kind="دخول" if isinstance(exc, AuthDown) else "بيئة")
     finally:
         release_lock(lock)
+        log_slow("الدورة كلها", time.monotonic() - t0)
 
 
 IDLE_STAGES = ("waiting_owner", "waiting_owner_merge", "waiting_window")  # لا يتقدّم فيها شيءٌ بلا المالك أو بلا الساعة: لا سببَ لإبقاء الجهاز صاحيًا
@@ -3584,11 +3646,12 @@ def code_signature() -> tuple:
 LOADED_CODE = code_signature()  # ما حمّلته هذه العملية؛ دمجُ إصلاحٍ في المشغّل لا يصلها إلا بعملية جديدة (#298 و#299 احتاجا إعادةَ تشغيلٍ يدويّة)
 
 
-def poll(cfg: dict, cycle=run_cycle, sleep=time.sleep, clock=time.monotonic, signature=code_signature) -> None:
+def poll(cfg: dict, cycle=run_cycle, sleep=time.sleep, clock=time.monotonic, signature=code_signature, started=process_age_s) -> None:
     """دوراتٌ كلَّ دقيقةٍ داخل تشغيل المهمّة: مهمّةُ الخمس دقائق تبقى كما هي ويقصر الانتظار بين مراحل البطاقة.
 
     تتوقّف الحلقةُ عند أوّل حدٍّ بين دورتين إن تغيّرت شيفرةُ المشغّل على القرص: العمليةُ تنتهي والمهمّةُ المجدولة التالية تحمّل الجديد،
     فلا يعمل بطاقةٌ بإصلاحٍ مدموجٍ قديم (W-20261123-011 أُغلقت بكودٍ حُمِّل قبل دمج الإصلاح)."""
+    log_slow("بدء العملية قبل أول دورة", started())
     end = clock() + POLL_WINDOW_S
     while True:
         out = cycle(cfg)

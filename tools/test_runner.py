@@ -162,6 +162,13 @@ class Fake(runner.Effects):
         return runner.Result(True, "", 0.02, 1), missing
 
 
+@pytest.fixture(autouse=True)
+def _no_live_runner_files(tmp_path, monkeypatch):
+    """القياسُ والنبضُ لا يُكتبان في دفتر المشغّل الحيّ حين تُشغَّل الاختبارات في نسخته (كان runner.beat يُكتب فيها)."""
+    monkeypatch.setattr(runner, "SLOW_LOG", tmp_path / "cycle_timing.jsonl")
+    monkeypatch.setattr(runner, "BEAT", tmp_path / "runner.beat")
+
+
 @pytest.fixture()
 def env(tmp_path, monkeypatch):
     monkeypatch.setattr(runner, "OWNER_QUEUE", tmp_path / "owner_queue.md")
@@ -934,6 +941,55 @@ def test_code_signature_ignores_tests_and_tracks_the_runner_files():
 def test_poll_stops_on_env_down_and_locked():
     assert _poll_with(["idle", "env_down"]) == 2
     assert _poll_with(["locked"]) == 1
+
+
+def _slow_lines():
+    import json
+    return [json.loads(x) for x in runner.SLOW_LOG.read_text(encoding="utf-8").splitlines()] if runner.SLOW_LOG.is_file() else []
+
+
+def test_timed_logs_only_a_step_over_the_threshold():
+    """2026-12-12: دوراتٌ دامت 10 إلى 18 دقيقة بلا حدثٍ يسمّي خطوتها؛ الخطوةُ التي تتجاوز 30 ث تُسجَّل باسمها ومدّتها."""
+    ticks = iter([0.0, 5.0, 100.0, 131.5])
+    with runner.timed("سريعة", clock=lambda: next(ticks)):
+        pass
+    with runner.timed("المعاينة", clock=lambda: next(ticks)):
+        pass
+    rows = _slow_lines()
+    assert [(r["step"], r["secs"]) for r in rows] == [("المعاينة", 31.5)] and rows[0]["pid"] == os.getpid()
+
+
+def test_sh_names_a_slow_command_without_its_long_arguments(monkeypatch):
+    monkeypatch.setattr(runner, "SLOW_STEP_S", 0)
+    runner.sh(["git", "--version", "x" * 200])
+    step = _slow_lines()[-1]["step"]
+    assert step.startswith("أمر: git --version ") and len(step) < 80  # نصُّ الطلب الطويل لا يدخل السجلّ
+
+
+def test_poll_logs_a_late_first_cycle():
+    """تشغيلُ 09:50 أنشأ بطاقةَ طلبٍ موجودٍ بعد 3.7 دقيقة من بدئه: ما قبل الدورة الأولى يُقاس أيضًا."""
+    runner.poll(CFG, lambda cfg: "locked", lambda s: None, lambda: 0.0, started=lambda: 222.0)
+    runner.poll(CFG, lambda cfg: "locked", lambda s: None, lambda: 0.0, started=lambda: 2.0)
+    assert [(r["step"], r["secs"]) for r in _slow_lines()] == [("بدء العملية قبل أول دورة", 222.0)]
+
+
+def test_process_age_is_this_process_lifetime():
+    age = runner.process_age_s()
+    assert 0 <= age < 24 * 3600 and (age > 0 or sys.platform != "win32")
+
+
+def test_run_cycle_takes_in_a_request_that_lands_mid_cycle(env, monkeypatch):
+    """طلبُ 2026-12-12 09:31:11 وصل بعد بدء الدورة بأربع ثوانٍ فانتظر خلفها 15 دقيقة: الالتقاطُ يعاد بعد المعاينة وبين المتابعات."""
+    lp, lock = env
+    runner.REQUESTS.mkdir()
+
+    def lands(cfg, fx, lpath):
+        (runner.REQUESTS / "r1.md").write_text("العنوان: ن\nالمطلوب: م\nمعايير القبول: ق\nالوسم: صغير\n", encoding="utf-8")
+
+    monkeypatch.setattr(runner, "preview_cycle", lands)
+    runner.run_cycle(CFG, Fake(), lp, lock)
+    assert (runner.REQUESTS / "r1.done").exists()
+    assert any(e["kind"] == "created" and e["data"].get("request_file") == "r1" for e in ledger.load_events(lp))
 
 
 def test_quick_check_fails_only_on_exit_one(tmp_path, monkeypatch):
